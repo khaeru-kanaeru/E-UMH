@@ -110,6 +110,19 @@
           "maxLength": 120,
           "description": "Display name of the Google user who last modified shared master config."
         },
+        "catalogRevision": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Lightweight revision token bumped when assyCatalog changes so clients skip re-reading unchanged shards."
+        },
+        "catalogReady": {
+          "type": "boolean",
+          "description": "True once the sharded assyCatalog index has been initialized for low-read browsing."
+        },
+        "catalogShardCount": {
+          "type": "number",
+          "description": "Number of active shard documents in assyCatalog."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -401,6 +414,66 @@
         "deletedAt",
         "createdAt"
       ]
+    },
+    "AssyCatalogShard": {
+      "title": "AssyCatalogShard",
+      "description": "Sharded lightweight Assy summary catalog (up to 1000 Assys per document) to minimize Firestore reads across thousands of records.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Shard document ID (e.g. shard_0)."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Initial creator Firebase Auth UID."
+        },
+        "shardIndex": {
+          "type": "number",
+          "description": "Zero-based shard index."
+        },
+        "revision": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Catalog revision token matching MasterConfig.catalogRevision."
+        },
+        "entries": {
+          "type": "array",
+          "description": "Compact Assy summary entries (max 1200 per shard)."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Google Auth UID of the user who last updated this shard."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "shardIndex",
+        "revision",
+        "entries",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -421,6 +494,12 @@
         "$ref": "#/entities/AssyRecord"
       },
       "description": "Shared Wire Harness Assy records and UMH snapshots with Google user attribution."
+    },
+    "/assyCatalog/{shardId}": {
+      "schema": {
+        "$ref": "#/entities/AssyCatalogShard"
+      },
+      "description": "Sharded lightweight Assy summary catalog for 0-to-low-read browsing, searching, charting, and duplicate checks."
     },
     "/refreshHistory/{historyId}": {
       "schema": {

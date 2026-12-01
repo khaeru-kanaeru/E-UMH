@@ -151,6 +151,12 @@ export function InputWizardModal({
   const [terminalRatios, setTerminalRatios] = useState<TerminalRatios>(
     initialPayload?.terminalRatios ?? {}
   );
+  const [housingInsertRatioPct, setHousingInsertRatioPct] = useState<number>(() => {
+    const raw = initialPayload?.params.housingInsertRatioPct;
+    return typeof raw === 'number' && Number.isFinite(raw)
+      ? Math.max(0, Math.min(100, raw))
+      : 100;
+  });
 
   const [applyAllRatio, setApplyAllRatio] = useState<number>(100);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -197,11 +203,18 @@ export function InputWizardModal({
       clampQty: 0,
     };
 
+    const initHousingInsertPct =
+      typeof initialPayload?.params.housingInsertRatioPct === 'number' &&
+      Number.isFinite(initialPayload.params.housingInsertRatioPct)
+        ? Math.max(0, Math.min(100, initialPayload.params.housingInsertRatioPct))
+        : 100;
+
     return (
       assyNo !== initAssy ||
       customer !== initCust ||
       masterCctStr !== initCct ||
       lotStr !== initLot ||
+      housingInsertRatioPct !== initHousingInsertPct ||
       partList.length !== (initialPayload?.partList.length ?? 0) ||
       ppcsList.length !== (initialPayload?.ppcsList.length ?? 0) ||
       assemblyCotList.length !== (initialPayload?.assemblyCotList.length ?? 0) ||
@@ -217,6 +230,7 @@ export function InputWizardModal({
     customer,
     masterCctStr,
     lotStr,
+    housingInsertRatioPct,
     partList.length,
     ppcsList.length,
     assemblyCotList.length,
@@ -350,6 +364,35 @@ export function InputWizardModal({
     () => calculateSpotTapeFromPartList(partList),
     [partList]
   );
+
+  const housingInsertPreview = useMemo(() => {
+    const sleeveQty = partList
+      .filter((r) => r.partName.toLowerCase().includes('sleeve'))
+      .reduce((a, b) => a + b.qty, 0);
+    const housingTerms = Math.max(
+      0,
+      partList
+        .filter(
+          (r) =>
+            r.partName.toLowerCase() === 'terminal' &&
+            !['110400', '110800', '8110-', '8150-', '7009-', '553800', '565200'].some((k) =>
+              r.partNumber.includes(k)
+            ) &&
+            !['R', 'B', 'P'].includes(r.partNumber.toUpperCase()[0] || '')
+        )
+        .reduce((a, b) => a + b.qty, 0) - sleeveQty
+    );
+    const pairs = housingTerms / 2;
+    const hPct = Math.max(0, Math.min(100, housingInsertRatioPct));
+    const aPct = 100 - hPct;
+    return {
+      totalPairs: pairs,
+      housingPairs: (pairs * hPct) / 100,
+      asmPairs: (pairs * aPct) / 100,
+      housingPct: hPct,
+      asmPct: aPct,
+    };
+  }, [partList, housingInsertRatioPct]);
 
   const markerPreviewItems = useMemo(() => {
     if (markerList.length > 0) {
@@ -715,6 +758,7 @@ export function InputWizardModal({
       allowanceMode: preservedAllowanceMode,
       pfdAllowancePct: preservedPfdAllowancePct,
       difficultyRating: preservedDifficultyRating,
+      housingInsertRatioPct: Math.max(0, Math.min(100, housingInsertRatioPct)),
     };
 
     onSaveAndCalculate({
@@ -1489,11 +1533,21 @@ export function InputWizardModal({
                               </p>
                               <p className="text-[11px] font-mono-num text-slate-500 mt-0.5">
                                 {cotSummary.v2.hasCotV2Rows
-                                  ? `${cotSummary.v2.cotV2RowCount} baris (${cotSummary.v2.totalPieces} pcs) · ${cotSummary.v2.totalLengthMm.toLocaleString()} mm · ${cotSummary.v2.totalSec.toFixed(2)} dtk (${cotSummary.v2.totalBaseUmhHr.toFixed(4)} hr)`
+                                  ? `${cotSummary.v2.cotV2RowCount} baris (${cotSummary.v2.totalPieces} pcs) · ${cotSummary.v2.totalLengthMm.toLocaleString()} mm · Point: ${cotSummary.v2.totalPointCount} (${cotSummary.v2.totalPointSec.toFixed(1)}s) · Branch: ${cotSummary.v2.totalBranchCount} (${cotSummary.v2.totalBranchSec.toFixed(1)}s) · Total: ${cotSummary.v2.totalSec.toFixed(2)} dtk`
                                   : assemblyCotList.length > 0
                                   ? `${cotSummary.count} titik · COT (C): ${cotSummary.cCount} · Taping TL: ${cotSummary.tapingTl.toLocaleString()} mm`
                                   : 'Belum dimuat'}
                               </p>
+                              {cotSummary.v2.branchStats.length > 0 && (
+                                <p className="text-[10px] font-mono-num text-indigo-700 mt-0.5 truncate">
+                                  Cabang terdeteksi:{' '}
+                                  {cotSummary.v2.branchStats
+                                    .slice(0, 6)
+                                    .map((b) => `${b.label} (${b.appearances}×)`)
+                                    .join(', ')}
+                                  {cotSummary.v2.branchStats.length > 6 ? '…' : ''}
+                                </p>
+                              )}
                             </div>
                             <button
                               type="button"
@@ -1505,6 +1559,54 @@ export function InputWizardModal({
                               <span>Lihat</span>
                             </button>
                           </div>
+
+                          {/* Rasio Terminal Insert di Housing (%) - muncul setelah COT ada */}
+                          {(assemblyCotList.length > 0 || housingInsertRatioPct < 100) && (
+                            <div className="py-2.5">
+                              <div className="rounded-lg border border-blue-200/80 bg-blue-50/40 px-3 py-2.5 space-y-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div>
+                                    <p className="text-xs font-bold text-slate-900">
+                                      Rasio Terminal Insert di Housing (%)
+                                    </p>
+                                    <p className="text-[11px] text-slate-500">
+                                      100% = semua ujung di-insert di Housing · sisa % masuk substep Insert Terminal Assembling.
+                                    </p>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      max="100"
+                                      step="1"
+                                      value={housingInsertRatioPct}
+                                      onChange={(e) =>
+                                        setHousingInsertRatioPct(
+                                          Math.max(0, Math.min(100, Number(e.target.value) || 0))
+                                        )
+                                      }
+                                      className="w-16 text-right font-mono-num text-xs font-bold px-2 py-1 bg-white border border-blue-200 rounded-md focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]/25 focus:border-[#1E3A8A]"
+                                    />
+                                    <span className="text-xs font-semibold text-slate-600">%</span>
+                                  </div>
+                                </div>
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num">
+                                  <span className="text-[#1E3A8A] font-semibold">
+                                    Housing: {housingInsertPreview.housingPct}%
+                                    {housingInsertPreview.totalPairs > 0
+                                      ? ` (${housingInsertPreview.housingPairs.toFixed(1)} pair)`
+                                      : ''}
+                                  </span>
+                                  <span className="text-amber-700 font-semibold">
+                                    Assembling: {housingInsertPreview.asmPct}%
+                                    {housingInsertPreview.totalPairs > 0
+                                      ? ` (${housingInsertPreview.asmPairs.toFixed(1)} pair)`
+                                      : ''}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+                          )}
 
                           {/* MARKER LIST row */}
                           <div className="py-2.5 flex items-center justify-between gap-3">
@@ -1920,7 +2022,9 @@ export function InputWizardModal({
                         {cotSummary.v2.hasCotV2Rows ? (
                           <>
                             {cotSummary.v2.cotV2RowCount} Baris ({cotSummary.v2.totalPieces} pcs) ·{' '}
-                            {cotSummary.v2.totalLengthMm.toLocaleString()} mm ·{' '}
+                            {cotSummary.v2.totalLengthMm.toLocaleString()} mm · Point:{' '}
+                            {cotSummary.v2.totalPointCount} ({cotSummary.v2.totalPointSec.toFixed(1)}s) · Branch:{' '}
+                            {cotSummary.v2.totalBranchCount} ({cotSummary.v2.totalBranchSec.toFixed(1)}s) ·{' '}
                             <span className="text-emerald-700 font-semibold">
                               {cotSummary.v2.totalSec.toFixed(2)} dtk ({cotSummary.v2.totalBaseUmhHr.toFixed(4)} hr)
                             </span>
@@ -1932,6 +2036,66 @@ export function InputWizardModal({
                           </>
                         )}
                       </p>
+                      {cotSummary.v2.branchStats.length > 0 && (
+                        <p className="text-[10px] font-mono-num text-indigo-700">
+                          Cabang Tube No:{' '}
+                          {cotSummary.v2.branchStats
+                            .slice(0, 6)
+                            .map((b) => `${b.label} (${b.appearances}×)`)
+                            .join(', ')}
+                          {cotSummary.v2.branchStats.length > 6 ? '…' : ''}
+                        </p>
+                      )}
+                    </div>
+
+                    {/* Rasio Terminal Insert di Housing (%) setelah upload COT */}
+                    <div className="pb-3 border-b border-slate-100 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <span className="text-xs font-bold text-slate-800 block">
+                            Rasio Terminal Insert di Housing (%)
+                          </span>
+                          <span className="text-[10px] text-slate-500">
+                            Sisa persentase otomatis masuk substep Insert Terminal di Assembling (rate hs_m3).
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <input
+                            type="number"
+                            min="0"
+                            max="100"
+                            step="1"
+                            value={housingInsertRatioPct}
+                            onChange={(e) =>
+                              setHousingInsertRatioPct(
+                                Math.max(0, Math.min(100, Number(e.target.value) || 0))
+                              )
+                            }
+                            className="w-16 text-right font-mono-num text-xs font-semibold px-2 py-1 bg-slate-50 border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]/25 focus:border-[#1E3A8A] transition-colors"
+                          />
+                          <span className="text-[11px] text-slate-500 font-semibold">%</span>
+                        </div>
+                      </div>
+                      {assemblyCotList.length === 0 && housingInsertRatioPct === 100 ? (
+                        <p className="text-[11px] text-slate-500">
+                          Default 100% di Housing. Upload sheet COT jika ada terminal yang di-insert di Assembling.
+                        </p>
+                      ) : (
+                        <div className="px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num">
+                          <span className="text-[#1E3A8A] font-semibold">
+                            Housing: {housingInsertPreview.housingPct}%
+                            {housingInsertPreview.totalPairs > 0
+                              ? ` (${housingInsertPreview.housingPairs.toFixed(1)} pair)`
+                              : ''}
+                          </span>
+                          <span className="text-amber-700 font-semibold">
+                            Assembling: {housingInsertPreview.asmPct}%
+                            {housingInsertPreview.totalPairs > 0
+                              ? ` (${housingInsertPreview.asmPairs.toFixed(1)} pair)`
+                              : ''}
+                          </span>
+                        </div>
+                      )}
                     </div>
 
                     {/* MARKER LIST Upload & Preview Row */}
@@ -2356,84 +2520,130 @@ export function InputWizardModal({
 
                 {previewTarget === 'assembly' && (
                   cotV2Summary.hasCotV2Rows ? (
-                    <table className="w-full text-left text-xs border-collapse">
-                      <thead>
-                        <tr className="border-b border-slate-200 text-slate-500">
-                          <th className="py-2 px-2">No</th>
-                          <th className="py-2 px-2">Tube No</th>
-                          <th className="py-2 px-2">Tube Name</th>
-                          <th className="py-2 px-2">DIA</th>
-                          <th className="py-2 px-2 text-right">Length (mm)</th>
-                          <th className="py-2 px-2 text-right">Qty</th>
-                          <th className="py-2 px-2 text-right">Pre-COT (s)</th>
-                          <th className="py-2 px-2 text-right">Ujung (s)</th>
-                          <th className="py-2 px-2 text-right">Post-COT (s)</th>
-                          <th className="py-2 px-2 text-right">Total (s)</th>
-                          <th className="py-2 px-2 text-right">Base UMH (hr)</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {cotV2Summary.rows.map((r, i) => (
-                          <tr key={i}>
-                            <td className="py-1.5 px-2 font-mono-num">{i + 1}</td>
-                            <td className="py-1.5 px-2 font-mono-num">{r.row.tubeNo || '-'}</td>
-                            <td className="py-1.5 px-2 font-mono-num font-medium">
-                              {r.row.tubeName || r.row.partName || '-'}
+                    <div className="space-y-3">
+                      {cotV2Summary.branchStats.length > 0 && (
+                        <div className="rounded-lg border border-indigo-200 bg-indigo-50/50 px-3.5 py-2.5 text-xs">
+                          <p className="font-bold text-indigo-950 mb-1.5">
+                            Deteksi Cabang (Branch) dari Kolom Tube No ({cotV2Summary.branchStats.length} cabang · {cotV2Summary.multiBranchCount} multi-branch)
+                          </p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {cotV2Summary.branchStats.map((b) => (
+                              <span
+                                key={b.label}
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono-num text-[11px] border ${
+                                  b.appearances >= 2
+                                    ? 'bg-amber-50 border-amber-300 text-amber-900 font-bold'
+                                    : 'bg-white border-indigo-200 text-indigo-800 font-medium'
+                                }`}
+                                title={`Terhubung ke: ${b.partners.join(', ') || '-'}`}
+                              >
+                                <span>Cabang {b.label}</span>
+                                <span>· {b.appearances}×</span>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      <table className="w-full text-left text-xs border-collapse">
+                        <thead>
+                          <tr className="border-b border-slate-200 text-slate-500">
+                            <th className="py-2 px-2">No</th>
+                            <th className="py-2 px-2">Tube No (Point / Branch)</th>
+                            <th className="py-2 px-2">Tube Name</th>
+                            <th className="py-2 px-2">DIA</th>
+                            <th className="py-2 px-2 text-right">Length (mm)</th>
+                            <th className="py-2 px-2 text-right">Qty</th>
+                            <th className="py-2 px-2 text-right">Pre-COT (s)</th>
+                            <th className="py-2 px-2 text-right">Post-COT (s)</th>
+                            <th className="py-2 px-2 text-right">Point (s)</th>
+                            <th className="py-2 px-2 text-right">Branch (s)</th>
+                            <th className="py-2 px-2 text-right">Total (s)</th>
+                            <th className="py-2 px-2 text-right">Base UMH (hr)</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {cotV2Summary.rows.map((r, i) => (
+                            <tr key={i}>
+                              <td className="py-1.5 px-2 font-mono-num">{i + 1}</td>
+                              <td className="py-1.5 px-2 font-mono-num">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-semibold text-slate-800">{r.row.tubeNo || '-'}</span>
+                                  {r.pointCount > 0 && (
+                                    <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[10px] font-semibold text-emerald-800">
+                                      {r.pointCount} Pt
+                                    </span>
+                                  )}
+                                  {r.branchCount > 0 && (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-[10px] font-semibold text-amber-800">
+                                      {r.branchCount} Br
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="py-1.5 px-2 font-mono-num font-medium">
+                                {r.row.tubeName || r.row.partName || '-'}
+                              </td>
+                              <td className="py-1.5 px-2 font-mono-num font-bold text-[#1E3A8A]">
+                                {r.resolvedDia}
+                              </td>
+                              <td className="py-1.5 px-2 text-right font-mono-num">
+                                {r.lengthMm.toLocaleString()}
+                              </td>
+                              <td className="py-1.5 px-2 text-right font-mono-num">{r.qty}</td>
+                              <td className="py-1.5 px-2 text-right font-mono-num">
+                                {r.totalPreSec.toFixed(2)}
+                              </td>
+                              <td className="py-1.5 px-2 text-right font-mono-num">
+                                {r.totalPostSec.toFixed(2)}
+                              </td>
+                              <td className="py-1.5 px-2 text-right font-mono-num text-emerald-800">
+                                {r.totalPointSec.toFixed(2)}
+                              </td>
+                              <td className="py-1.5 px-2 text-right font-mono-num text-amber-800">
+                                {r.totalBranchSec.toFixed(2)}
+                              </td>
+                              <td className="py-1.5 px-2 text-right font-mono-num font-semibold text-slate-900">
+                                {r.totalSec.toFixed(2)}
+                              </td>
+                              <td className="py-1.5 px-2 text-right font-mono-num text-emerald-700">
+                                {r.baseUmhHr.toFixed(4)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                        <tfoot>
+                          <tr className="border-t-2 border-slate-300 bg-slate-50 font-semibold text-slate-900">
+                            <td colSpan={4} className="py-2 px-2">
+                              TOTAL TAPING COT (Master_COT_V2 · Point: {cotV2Summary.totalPointCount}, Branch: {cotV2Summary.totalBranchCount})
                             </td>
-                            <td className="py-1.5 px-2 font-mono-num font-bold text-[#1E3A8A]">
-                              {r.resolvedDia}
+                            <td className="py-2 px-2 text-right font-mono-num">
+                              {cotV2Summary.totalLengthMm.toLocaleString()}
                             </td>
-                            <td className="py-1.5 px-2 text-right font-mono-num">
-                              {r.lengthMm.toLocaleString()}
+                            <td className="py-2 px-2 text-right font-mono-num">
+                              {cotV2Summary.totalPieces}
                             </td>
-                            <td className="py-1.5 px-2 text-right font-mono-num">{r.qty}</td>
-                            <td className="py-1.5 px-2 text-right font-mono-num">
-                              {r.totalPreSec.toFixed(2)}
+                            <td className="py-2 px-2 text-right font-mono-num">
+                              {cotV2Summary.totalPreSec.toFixed(2)}
                             </td>
-                            <td className="py-1.5 px-2 text-right font-mono-num">
-                              {r.totalUjungSec.toFixed(2)}
+                            <td className="py-2 px-2 text-right font-mono-num">
+                              {cotV2Summary.totalPostSec.toFixed(2)}
                             </td>
-                            <td className="py-1.5 px-2 text-right font-mono-num">
-                              {r.totalPostSec.toFixed(2)}
+                            <td className="py-2 px-2 text-right font-mono-num text-emerald-800">
+                              {cotV2Summary.totalPointSec.toFixed(2)}
                             </td>
-                            <td className="py-1.5 px-2 text-right font-mono-num font-semibold text-slate-900">
-                              {r.totalSec.toFixed(2)}
+                            <td className="py-2 px-2 text-right font-mono-num text-amber-800">
+                              {cotV2Summary.totalBranchSec.toFixed(2)}
                             </td>
-                            <td className="py-1.5 px-2 text-right font-mono-num text-emerald-700">
-                              {r.baseUmhHr.toFixed(4)}
+                            <td className="py-2 px-2 text-right font-mono-num">
+                              {cotV2Summary.totalSec.toFixed(2)}
+                            </td>
+                            <td className="py-2 px-2 text-right font-mono-num text-emerald-700">
+                              {cotV2Summary.totalBaseUmhHr.toFixed(4)}
                             </td>
                           </tr>
-                        ))}
-                      </tbody>
-                      <tfoot>
-                        <tr className="border-t-2 border-slate-300 bg-slate-50 font-semibold text-slate-900">
-                          <td colSpan={4} className="py-2 px-2">
-                            TOTAL TAPING COT (Master_COT_V2)
-                          </td>
-                          <td className="py-2 px-2 text-right font-mono-num">
-                            {cotV2Summary.totalLengthMm.toLocaleString()}
-                          </td>
-                          <td className="py-2 px-2 text-right font-mono-num">
-                            {cotV2Summary.totalPieces}
-                          </td>
-                          <td className="py-2 px-2 text-right font-mono-num">
-                            {cotV2Summary.totalPreSec.toFixed(2)}
-                          </td>
-                          <td className="py-2 px-2 text-right font-mono-num">
-                            {cotV2Summary.totalUjungSec.toFixed(2)}
-                          </td>
-                          <td className="py-2 px-2 text-right font-mono-num">
-                            {cotV2Summary.totalPostSec.toFixed(2)}
-                          </td>
-                          <td className="py-2 px-2 text-right font-mono-num">
-                            {cotV2Summary.totalSec.toFixed(2)}
-                          </td>
-                          <td className="py-2 px-2 text-right font-mono-num text-emerald-700">
-                            {cotV2Summary.totalBaseUmhHr.toFixed(4)}
-                          </td>
-                        </tr>
-                      </tfoot>
-                    </table>
+                        </tfoot>
+                      </table>
+                    </div>
                   ) : (
                     <table className="w-full text-left text-xs border-collapse">
                       <thead>

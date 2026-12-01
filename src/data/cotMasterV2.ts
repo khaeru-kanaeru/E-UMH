@@ -216,6 +216,96 @@ export function getCotDiaWeight(diaCode: string): number {
   return COT_DIA_WEIGHTS[norm] ?? 1.00;
 }
 
+export type CotNodeKind = 'point' | 'branch';
+
+export interface CotParsedNode {
+  label: string;
+  kind: CotNodeKind;
+}
+
+export interface CotParsedTubeNo {
+  raw: string;
+  nodes: CotParsedNode[];
+  pointNodes: string[];
+  branchNodes: string[];
+  pointCount: number;
+  branchCount: number;
+  hasParsedNodes: boolean;
+}
+
+export interface CotBranchStat {
+  label: string;
+  appearances: number;
+  uniquePartners: number;
+  partners: string[];
+}
+
+/**
+ * Klasifikasi token node dari kolom Tube No pada sheet COT:
+ * - Angka atau angka + huruf (1, 2, 3, 1A, 2A, 54) => 'point' (ujung)
+ * - Huruf atau huruf + angka (A, B, C, A1, A2, AJ1) => 'branch' (cabang)
+ */
+export function classifyCotNodeToken(rawToken: string): CotParsedNode | null {
+  const clean = String(rawToken ?? '').trim().toUpperCase();
+  if (!clean) return null;
+  if (/^\d+[A-Z0-9]*$/.test(clean)) {
+    return { label: clean, kind: 'point' };
+  }
+  if (/^[A-Z]+[A-Z0-9]*$/.test(clean)) {
+    return { label: clean, kind: 'branch' };
+  }
+  return null;
+}
+
+/**
+ * Parse kolom Tube No (contoh: "1-A", "A-B", "B-2", "AJ1-54") menjadi daftar Point (ujung) & Branch (cabang).
+ */
+export function parseCotTubeNoNodes(tubeNo?: string): CotParsedTubeNo {
+  const raw = String(tubeNo ?? '').trim().toUpperCase();
+  if (!raw) {
+    return {
+      raw: '',
+      nodes: [],
+      pointNodes: [],
+      branchNodes: [],
+      pointCount: 0,
+      branchCount: 0,
+      hasParsedNodes: false,
+    };
+  }
+
+  const parts = raw
+    .replace(/->/g, '-')
+    .split(/[-–—/~]+|\s+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  const nodes: CotParsedNode[] = [];
+  const pointNodes: string[] = [];
+  const branchNodes: string[] = [];
+
+  for (const part of parts) {
+    const classified = classifyCotNodeToken(part);
+    if (!classified) continue;
+    nodes.push(classified);
+    if (classified.kind === 'point') {
+      pointNodes.push(classified.label);
+    } else {
+      branchNodes.push(classified.label);
+    }
+  }
+
+  return {
+    raw,
+    nodes,
+    pointNodes,
+    branchNodes,
+    pointCount: pointNodes.length,
+    branchCount: branchNodes.length,
+    hasParsedNodes: nodes.length > 0,
+  };
+}
+
 export interface CotRowCalcV2 {
   row: AssemblyCotItem;
   diaCode: string;
@@ -225,11 +315,17 @@ export interface CotRowCalcV2 {
   qty: number;
   diaWeight: number;
   weightedLengthMm: number;
+  pointNodes: string[];
+  branchNodes: string[];
+  pointCount: number;
+  branchCount: number;
   preFull: number;
   preHalf: number;
   preSpot: number;
   tPre: number;
   tInsert: number;
+  tPoint: number;
+  tBranch: number;
   tUjung: number;
   postFull: number;
   postHalf: number;
@@ -238,6 +334,8 @@ export interface CotRowCalcV2 {
   secPerUnit: number;
   totalPreSec: number;
   totalInsertSec: number;
+  totalPointSec: number;
+  totalBranchSec: number;
   totalUjungSec: number;
   totalPostSec: number;
   totalSec: number;
@@ -261,10 +359,16 @@ export interface CotTapingV2Summary {
   hCotQty: number;
   hCotLengthMm: number;
   hCotInsertSec: number;
+  totalPointCount: number;
+  totalBranchCount: number;
+  totalPointSec: number;
+  totalBranchSec: number;
   totalUjungSec: number;
   totalPostSec: number;
   totalSec: number;
   totalBaseUmhHr: number;
+  branchStats: CotBranchStat[];
+  multiBranchCount: number;
 }
 
 /**
@@ -320,6 +424,10 @@ export function calculateCotRowTapingV2(
   const Q = item.qty !== undefined ? Math.max(0, Number(item.qty) || 0) : 1;
   const weightedLengthMm = L * Q * diaWeight;
 
+  const parsedTubeNo = parseCotTubeNoNodes(item.tubeNo);
+  const pointCount = parsedTubeNo.hasParsedNodes ? parsedTubeNo.pointCount : 2;
+  const branchCount = parsedTubeNo.hasParsedNodes ? parsedTubeNo.branchCount : 0;
+
   if (L <= 0 || Q <= 0) {
     return {
       row: item,
@@ -330,11 +438,17 @@ export function calculateCotRowTapingV2(
       qty: Q,
       diaWeight,
       weightedLengthMm: 0,
+      pointNodes: parsedTubeNo.pointNodes,
+      branchNodes: parsedTubeNo.branchNodes,
+      pointCount: 0,
+      branchCount: 0,
       preFull: 0,
       preHalf: 0,
       preSpot: 0,
       tPre: 0,
       tInsert: 0,
+      tPoint: 0,
+      tBranch: 0,
       tUjung: 0,
       postFull: 0,
       postHalf: 0,
@@ -343,6 +457,8 @@ export function calculateCotRowTapingV2(
       secPerUnit: 0,
       totalPreSec: 0,
       totalInsertSec: 0,
+      totalPointSec: 0,
+      totalBranchSec: 0,
       totalUjungSec: 0,
       totalPostSec: 0,
       totalSec: 0,
@@ -375,7 +491,7 @@ export function calculateCotRowTapingV2(
     options.cotBPerMmSec >= 0
       ? options.cotBPerMmSec
       : 0.035;
-  // 1. Pre-COT (taping wire bundle sebelum masuk COT)
+  // 1. Pre-COT (taping wire bundle sebelum masuk COT — rata-rata Full/Half/Spot Pitch)
   const preFull = preBase + L * factor.preFull;
   const preHalf = preBase + L * factor.preHalf;
   const preSpotCount = Math.max(1, Math.floor(L / 150));
@@ -385,10 +501,15 @@ export function calculateCotRowTapingV2(
   // 2. Pemasangan Selang COT (semua COT & H-COT disetarakan Slit)
   const tInsert = cotBBase + L * cotBPerMm;
 
-  // 3. Tutup ujung multi-branch per diameter
-  const tUjung = factor.tUjungBranch;
+  // 3. Taping Point (ujung) & Branch (cabang) terpisah berdasarkan kolom Tube No:
+  //    Point unit = tUjungBranch / 2; Branch unit = 2x Point = tUjungBranch
+  const pointUnitSec = factor.tUjungBranch / 2;
+  const branchUnitSec = pointUnitSec * 2;
+  const tPoint = pointCount * pointUnitSec;
+  const tBranch = branchCount * branchUnitSec;
+  const tUjung = tPoint + tBranch;
 
-  // 4. Post-COT (taping luar setelah COT terpasang)
+  // 4. Post-COT (taping luar setelah COT terpasang — rata-rata Full/Half/Spot Pitch)
   const postFull = postBase + L * factor.postFull;
   const postHalf = postBase + L * factor.postHalf;
   const postSpotPoints = Math.floor(L / 150);
@@ -398,6 +519,8 @@ export function calculateCotRowTapingV2(
   const secPerUnit = tPre + tUjung + tPost;
   const totalPreSec = tPre * Q;
   const totalInsertSec = tInsert * Q;
+  const totalPointSec = tPoint * Q;
+  const totalBranchSec = tBranch * Q;
   const totalUjungSec = tUjung * Q;
   const totalPostSec = tPost * Q;
   const totalSec = secPerUnit * Q;
@@ -412,11 +535,17 @@ export function calculateCotRowTapingV2(
     qty: Q,
     diaWeight,
     weightedLengthMm,
+    pointNodes: parsedTubeNo.pointNodes,
+    branchNodes: parsedTubeNo.branchNodes,
+    pointCount,
+    branchCount,
     preFull,
     preHalf,
     preSpot,
     tPre,
     tInsert,
+    tPoint,
+    tBranch,
     tUjung,
     postFull,
     postHalf,
@@ -425,6 +554,8 @@ export function calculateCotRowTapingV2(
     secPerUnit,
     totalPreSec,
     totalInsertSec,
+    totalPointSec,
+    totalBranchSec,
     totalUjungSec,
     totalPostSec,
     totalSec,
@@ -459,10 +590,16 @@ export function calculateCotTapingV2Summary(
       hCotQty: 0,
       hCotLengthMm: 0,
       hCotInsertSec: 0,
+      totalPointCount: 0,
+      totalBranchCount: 0,
+      totalPointSec: 0,
+      totalBranchSec: 0,
       totalUjungSec: 0,
       totalPostSec: 0,
       totalSec: 0,
       totalBaseUmhHr: 0,
+      branchStats: [],
+      multiBranchCount: 0,
     };
   }
 
@@ -479,9 +616,15 @@ export function calculateCotTapingV2Summary(
   let hCotQty = 0;
   let hCotLengthMm = 0;
   let hCotInsertSec = 0;
+  let totalPointCount = 0;
+  let totalBranchCount = 0;
+  let totalPointSec = 0;
+  let totalBranchSec = 0;
   let totalUjungSec = 0;
   let totalPostSec = 0;
   let totalSec = 0;
+
+  const branchTracker = new Map<string, { appearances: number; partners: Set<string> }>();
 
   for (const r of rows) {
     totalPieces += r.qty;
@@ -499,10 +642,37 @@ export function calculateCotTapingV2Summary(
       cotBLengthMm += r.lengthMm * r.qty;
       cotBInsertSec += r.totalInsertSec;
     }
+    totalPointCount += r.pointCount * r.qty;
+    totalBranchCount += r.branchCount * r.qty;
+    totalPointSec += r.totalPointSec;
+    totalBranchSec += r.totalBranchSec;
     totalUjungSec += r.totalUjungSec;
     totalPostSec += r.totalPostSec;
     totalSec += r.totalSec;
+
+    if (r.qty > 0 && r.lengthMm > 0 && r.branchNodes.length > 0) {
+      const allRowNodes = [...r.pointNodes, ...r.branchNodes];
+      r.branchNodes.forEach((bLabel) => {
+        const entry = branchTracker.get(bLabel) ?? { appearances: 0, partners: new Set<string>() };
+        entry.appearances += r.qty;
+        allRowNodes.forEach((n) => {
+          if (n !== bLabel) entry.partners.add(n);
+        });
+        branchTracker.set(bLabel, entry);
+      });
+    }
   }
+
+  const branchStats: CotBranchStat[] = Array.from(branchTracker.entries())
+    .map(([label, info]) => ({
+      label,
+      appearances: info.appearances,
+      uniquePartners: info.partners.size,
+      partners: Array.from(info.partners),
+    }))
+    .sort((a, b) => b.appearances - a.appearances || a.label.localeCompare(b.label));
+
+  const multiBranchCount = branchStats.filter((b) => b.appearances >= 2).length;
 
   return {
     hasCotV2Rows: true,
@@ -520,10 +690,16 @@ export function calculateCotTapingV2Summary(
     hCotQty,
     hCotLengthMm,
     hCotInsertSec,
+    totalPointCount,
+    totalBranchCount,
+    totalPointSec,
+    totalBranchSec,
     totalUjungSec,
     totalPostSec,
     totalSec,
     totalBaseUmhHr: totalSec / 3600,
+    branchStats,
+    multiBranchCount,
   };
 }
 

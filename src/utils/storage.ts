@@ -10,6 +10,7 @@ import {
 } from '../data/defaultStdDb';
 import { calculateUmh } from '../engine/umhCalculator';
 import {
+  AssyCatalogEntry,
   AssyInputPayload,
   AssyRecord,
   AutoCutItem,
@@ -450,3 +451,62 @@ export function saveMasterChangeHistory(entries: MasterChangeHistoryEntry[]): vo
   mem.masterChangeHistory = entries;
   void idbSet(KEY_MASTER_HISTORY, entries);
 }
+
+const KEY_CLOUD_CATALOG = 'wh_cloud_assy_catalog_v1';
+const KEY_CLOUD_DETAIL_CACHE = 'wh_cloud_assy_details_v1';
+
+export interface CloudCatalogCachePayload {
+  revision: string;
+  entries: AssyCatalogEntry[];
+}
+
+export async function loadCloudCatalogCache(): Promise<CloudCatalogCachePayload | null> {
+  const cached = await idbGet<CloudCatalogCachePayload>(KEY_CLOUD_CATALOG);
+  if (cached && typeof cached.revision === 'string' && Array.isArray(cached.entries)) {
+    return cached;
+  }
+  return null;
+}
+
+export async function saveCloudCatalogCache(
+  revision: string,
+  entries: AssyCatalogEntry[]
+): Promise<void> {
+  await idbSet(KEY_CLOUD_CATALOG, { revision, entries });
+}
+
+export async function loadCloudDetailCacheMap(): Promise<Record<string, AssyRecord>> {
+  const cached = await idbGet<Record<string, AssyRecord>>(KEY_CLOUD_DETAIL_CACHE);
+  return cached && typeof cached === 'object' ? cached : {};
+}
+
+export async function putCloudDetailCacheRecords(records: AssyRecord[]): Promise<void> {
+  if (records.length === 0) return;
+  const map = await loadCloudDetailCacheMap();
+  records.forEach((rec) => {
+    if (!rec._isCatalogStub) {
+      map[rec.id] = rec;
+    }
+  });
+  await idbSet(KEY_CLOUD_DETAIL_CACHE, map);
+}
+
+export async function deleteCloudDetailCacheIds(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const map = await loadCloudDetailCacheMap();
+  let changed = false;
+  ids.forEach((id) => {
+    if (id in map) {
+      delete map[id];
+      changed = true;
+    }
+  });
+  if (changed) {
+    await idbSet(KEY_CLOUD_DETAIL_CACHE, map);
+  }
+}
+
+export async function clearCloudDetailCache(): Promise<void> {
+  await idbDelete(KEY_CLOUD_DETAIL_CACHE);
+}
+

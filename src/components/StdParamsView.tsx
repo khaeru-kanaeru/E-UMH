@@ -645,10 +645,13 @@ export function StdParamsView({
                     T_pre = ((3.5 + L × Pre_Full) + (3.5 + L × Pre_Half) + (3.5 + max(1, floor(L / 150)) × T_Spot)) / 3
                   </p>
                   <p className="font-mono-num text-slate-700">
-                    T_ujung = T_Ujung_Branch &nbsp;|&nbsp; T_post = ((3.5 + L × Post_Full) + (3.5 + L × Post_Half) + (floor(L / 150) &gt; 0 ? 3.5 + floor(L / 150) × T_Spot : 0)) / 3 &nbsp;|&nbsp; Detik/Baris = (T_pre + T_ujung + T_post) × QTY
+                    T_post = ((3.5 + L × Post_Full) + (3.5 + L × Post_Half) + (floor(L / 150) &gt; 0 ? 3.5 + floor(L / 150) × T_Spot : 0)) / 3
+                  </p>
+                  <p className="font-mono-num text-slate-700">
+                    T_point = Qty_Point × (T_Ujung_Branch / 2) &nbsp;|&nbsp; T_branch = Qty_Branch × T_Ujung_Branch (2× Point, dari Tube No angka = Point &amp; huruf = Branch)
                   </p>
                   <p className="text-slate-500">
-                    Perubahan nilai matriks di sini otomatis diterapkan pada kalkulasi Base UMH (Total Detik / 3600) saat input maupun refresh UMH.
+                    Point, Branch, dan Spot Tape (ns) dipisah menjadi substep masing-masing pada Proses #17. Rasio Terminal Insert di Housing (%) membagi waktu Insert Terminal (hs_m3) antara Housing (#16) dan Assembling (#17).
                   </p>
                 </div>
               )}

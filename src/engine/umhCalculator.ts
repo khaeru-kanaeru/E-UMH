@@ -260,6 +260,32 @@ function executeVariant(
     return k in ratios ? ratios[k] / 100 : 1.0;
   };
 
+  const rawHousingInsertPct = params.housingInsertRatioPct;
+  const housingInsertRatioPct =
+    typeof rawHousingInsertPct === 'number' && Number.isFinite(rawHousingInsertPct)
+      ? Math.max(0, Math.min(100, rawHousingInsertPct))
+      : 100;
+  const housingInsertShare = housingInsertRatioPct / 100;
+  const asmInsertShare = 1 - housingInsertShare;
+
+  const sleeveQtyShared = pl
+    .filter((r) => r.partName.toLowerCase().includes('sleeve'))
+    .reduce((a, b) => a + b.qty, 0);
+  const housingTermsShared = Math.max(
+    0,
+    pl
+      .filter(
+        (r) =>
+          r.partName.toLowerCase() === 'terminal' &&
+          !['110400', '110800', '8110-', '8150-', '7009-', '553800', '565200'].some((k) =>
+            r.partNumber.includes(k)
+          ) &&
+          !['R', 'B', 'P'].includes(r.partNumber.toUpperCase()[0] || '')
+      )
+      .reduce((a, b) => a + b.qty, 0) - sleeveQtyShared
+  );
+  const insertTerminalPairsShared = housingTermsShared / 2;
+
   const circuitAllocs: CircuitAlloc[] = ppcs.map((r) => {
     const sz = parseWireSize(r.sizeRaw);
     const eligibleR = isAcLotActive && r.rAc && sz < 3;
@@ -880,9 +906,6 @@ function executeVariant(
         const connQty = pl
           .filter((r) => r.routingId === 20 && r.partName.toLowerCase() === 'connector')
           .reduce((a, b) => a + b.qty, 0);
-        const sleeveQty = pl
-          .filter((r) => r.partName.toLowerCase().includes('sleeve'))
-          .reduce((a, b) => a + b.qty, 0);
 
         const nonJointCct = ppcsCount - jointCctsAll.length;
         const hsBefore =
@@ -900,17 +923,9 @@ function executeVariant(
             r.af.toLowerCase().includes('sleeve') && r.ag.toLowerCase().includes('sleeve');
           return !(bothKey || bothPref || bothSlv);
         }).length;
-        const housingTerms =
-          pl
-            .filter(
-              (r) =>
-                r.partName.toLowerCase() === 'terminal' &&
-                !['110400', '110800', '8110-', '8150-', '7009-', '553800', '565200'].some((k) =>
-                  r.partNumber.includes(k)
-                ) &&
-                !['R', 'B', 'P'].includes(r.partNumber.toUpperCase()[0] || '')
-            )
-            .reduce((a, b) => a + b.qty, 0) - sleeveQty;
+        const housingTerms = housingTermsShared;
+        const housingInsertPairs = insertTerminalPairsShared * housingInsertShare;
+        const hsInsertRate = getP('hs_m3');
 
         const hsAfter =
           ((housingCcts * getP('hs_a1') + getP('hs_a2') + getP('hs_a3')) * getP('hs_a_pq')) / lot;
@@ -919,14 +934,18 @@ function executeVariant(
           mkSub('Pre-Housing', 'Pattern A (non-joint) & Pattern B (joint)', 'sec/lot -> sec/unit(pcs)', ppcsCount, 15.45, hsBefore),
           mkSub('Main Housing', 'Prepare connector (Routing ID 20)', 'sec/unit(pcs)', connQty, getP('hs_m1'), getP('hs_m1') * connQty),
           mkSub('Main Housing', 'Prepare wire (All non-ring/joint CCT)', 'sec/unit(pcs)', housingCcts, getP('hs_m2'), getP('hs_m2') * housingCcts),
-          mkSub('Main Housing', 'Insert terminal into connector (per pair)', 'sec/unit(pcs)', housingTerms / 2, getP('hs_m3'), getP('hs_m3') * (housingTerms / 2)),
+          mkSub('Main Housing', 'Insert terminal into connector (per pair)', 'sec/unit(pcs)', housingInsertPairs, hsInsertRate, hsInsertRate * housingInsertPairs),
           mkSub('Post-Housing', 'Making, organizing & tidying wire bundles', 'sec/lot -> sec/unit(pcs)', housingCcts, 3.16, hsAfter),
         ];
 
         const baseSec = subSteps.reduce((s, x) => s + x.baseSec, 0);
+        const ratioNote =
+          housingInsertRatioPct < 100
+            ? ` | Insert: ${housingInsertRatioPct}% Housing / ${100 - housingInsertRatioPct}% Asm`
+            : '';
         return {
           active: baseSec > 0,
-          summaryNote: `PQ=1 | Non-J: ${nonJointCct}, J: ${jointCctsAll.length} | Conn: ${connQty} | Term: ${housingTerms}`,
+          summaryNote: `PQ=1 | Non-J: ${nonJointCct}, J: ${jointCctsAll.length} | Conn: ${connQty} | Term: ${housingTerms}${ratioNote}`,
           subSteps,
           baseSec,
         };
@@ -958,6 +977,8 @@ function executeVariant(
         const totalCotInsertSec = cotV2.totalInsertSec;
         const cotBQty = cotV2.cotBQty;
         const hCotQty = cotV2.hCotQty;
+        const totalPointCount = cotV2.totalPointCount;
+        const totalBranchCount = cotV2.totalBranchCount;
 
         const spotFromPl = calculateSpotTapeFromPartList(pl);
         const {
@@ -982,7 +1003,8 @@ function executeVariant(
 
         const avgPreRate = totalCotQty > 0 ? cotV2.totalPreSec / totalCotQty : 0;
         const avgCotInsertRate = totalCotQty > 0 ? totalCotInsertSec / totalCotQty : 0;
-        const avgUjungRate = totalCotQty > 0 ? cotV2.totalUjungSec / totalCotQty : 0;
+        const avgPointRate = totalPointCount > 0 ? cotV2.totalPointSec / totalPointCount : 0;
+        const avgBranchRate = totalBranchCount > 0 ? cotV2.totalBranchSec / totalBranchCount : 0;
         const avgPostRate = totalCotQty > 0 ? cotV2.totalPostSec / totalCotQty : 0;
 
         const measuringQty = Math.ceil(totalTarikanCot * 1.15);
@@ -994,6 +1016,8 @@ function executeVariant(
         const rateClamp = getP('as_clm', 29.11);
         const rateNameplate = getP('as_nmp', 20.0);
         const rateBarcode = getP('as_bar', 166.0);
+        const asmInsertPairs = insertTerminalPairsShared * asmInsertShare;
+        const rateHousingInsert = getP('hs_m3', 7.32);
 
         const rateRemove = getP('as_rem', 1.23);
         const rateScanEnd = getP('as_scan_end', 5.0);
@@ -1011,11 +1035,13 @@ function executeVariant(
           mkSub('Setting Wire', `Setting Wires on Board (Weighted COT mm × ${rateSetPerMm.toFixed(2)} × DF ${cctDensityFactor.toFixed(3)})`, 'sec/unit(pcs)', totalCotLengthMm, settingWireRate, settingWireSec),
           mkSub('Master_COT_V2', 'Taping Pre-COT (Full/Half 25mm/Spot 150mm + 3.5s, per DIA)', 'sec/unit(pcs)', totalCotQty, avgPreRate, cotV2.totalPreSec),
           mkSub('Pemasangan COT', cotInsertLabel, 'sec/unit(pcs)', totalCotQty, avgCotInsertRate, totalCotInsertSec),
-          mkSub('Master_COT_V2', 'Tutup Ujung & Taping Branch / Persimpangan COT (Multi-Branch D7–D36)', 'sec/unit(pcs)', totalCotQty, avgUjungRate, cotV2.totalUjungSec),
           mkSub('Master_COT_V2', 'Taping Post-COT (Full/Half 25mm/Spot 150mm + 3.5s, per DIA)', 'sec/unit(pcs)', totalCotQty, avgPostRate, cotV2.totalPostSec),
+          mkSub('Master_COT_V2', 'Taping Point / Ujung COT (Tube No: angka)', 'sec/unit(pcs)', totalPointCount, avgPointRate, cotV2.totalPointSec),
+          mkSub('Master_COT_V2', 'Taping Branch / Cabang COT (Tube No: huruf, 2× Point)', 'sec/unit(pcs)', totalBranchCount, avgBranchRate, cotV2.totalBranchSec),
+          mkSub('Spot Tape', 'Taping Spot Tape Assembly (ns)', 'sec/unit(pcs)', ns, rateSpot, ns * rateSpot),
+          mkSub('Insert Terminal', 'Insert Terminal di Assembling (rasio sisa Housing)', 'sec/unit(pcs)', asmInsertPairs, rateHousingInsert, asmInsertPairs * rateHousingInsert),
           mkSub('Measuring', 'Measuring dimensi panjang branch (+15% non-COT)', 'sec/unit(pcs)', measuringQty, rateMeasuring, measuringQty * rateMeasuring),
           mkSub('Accessories', 'Attaching Markers (nm)', 'sec/unit(pcs)', nm, rateMarker, nm * rateMarker),
-          mkSub('Accessories', 'Attaching Spot Tape Tambahan (ns)', 'sec/unit(pcs)', ns, rateSpot, ns * rateSpot),
           mkSub('Accessories', 'Attaching Clips (nx)', 'sec/unit(pcs)', nx, rateClip, nx * rateClip),
           mkSub('Accessories', 'Attaching Clamps (ny)', 'sec/unit(pcs)', ny, rateClamp, ny * rateClamp),
           mkSub('Accessories', 'Attaching Nameplates (nn)', 'sec/unit(pcs)', nn, rateNameplate, nn * rateNameplate),
@@ -1026,10 +1052,20 @@ function executeVariant(
         ];
 
         const baseSec = subSteps.reduce((s, x) => s + x.baseSec, 0);
+        const topMultiBranches = cotV2.branchStats
+          .filter((b) => b.appearances >= 2)
+          .slice(0, 3)
+          .map((b) => `${b.label}:${b.appearances}×`)
+          .join(', ');
+        const branchNote = topMultiBranches ? ` (Multi: ${topMultiBranches})` : '';
+        const insertAsmNote =
+          asmInsertShare > 0
+            ? ` | Insert Asm: ${Math.round(asmInsertShare * 100)}% (${asmInsertPairs.toFixed(1)} pair)`
+            : '';
         const summaryNote =
           `COT: ${totalCotLengthMm.toFixed(0)} mm (${totalCotQty} pcs: B=${cotBQty}, H=${hCotQty}) | ` +
-          `PPCS: ${totalCctPpcs} CCT (DF ×${cctDensityFactor.toFixed(3)}) | ` +
-          `Taping COT: ${cotV2.totalSec.toFixed(1)}s + Pasang: ${totalCotInsertSec.toFixed(1)}s | ` +
+          `Point: ${totalPointCount} (${cotV2.totalPointSec.toFixed(1)}s) · Branch: ${totalBranchCount} (${cotV2.totalBranchSec.toFixed(1)}s)${branchNote} | ` +
+          `Pre+Post: ${(cotV2.totalPreSec + cotV2.totalPostSec).toFixed(1)}s + Pasang: ${totalCotInsertSec.toFixed(1)}s${insertAsmNote} | ` +
           `Meas: ${measuringQty}`;
 
         return {

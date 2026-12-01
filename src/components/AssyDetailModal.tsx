@@ -1,15 +1,18 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   Check,
-  ChevronDown,
+  ChevronLeft,
   ChevronRight,
+  Clock,
   Download,
   Edit3,
   FileSpreadsheet,
   FileText,
   Languages,
   Layers,
+  LayoutDashboard,
   Loader2,
   Printer,
   Save,
@@ -214,7 +217,7 @@ export function AssyDetailModal({
   const [activeVariant, setActiveVariant] = useState<ResultVariant>('reg');
   const [activeMode, setActiveMode] = useState<AllowanceMode>(record.params.allowanceMode);
   const [uiLang, setUiLang] = useState<UiLang>('id');
-  const [expandedIds, setExpandedIds] = useState<Set<ProcessId>>(new Set([2, 3, 17]));
+  const [activeNav, setActiveNav] = useState<'overview' | ProcessId>('overview');
 
   // Sub-modal: Tetapkan Allowance & Tingkat Kesulitan
   const [configModalOpen, setConfigModalOpen] = useState<boolean>(false);
@@ -243,6 +246,7 @@ export function AssyDetailModal({
     setWorkingRecord(record);
     setActiveMode(record.params.allowanceMode);
     setHasPendingChanges(false);
+    setActiveNav('overview');
   }, [record]);
 
   const difficultyMatrix = stdDb.difficultyMatrix;
@@ -405,6 +409,7 @@ export function AssyDetailModal({
       };
       await onSaveRecord(recordToSave);
       setHasPendingChanges(false);
+      setShowCancelConfirm(false);
     } finally {
       setIsSaving(false);
     }
@@ -467,15 +472,39 @@ export function AssyDetailModal({
     setExportPicker(null);
   };
 
-  const toggleProcessDrawer = (pid: ProcessId, hasSubSteps: boolean) => {
-    if (!hasSubSteps) return;
-    setExpandedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(pid)) next.delete(pid);
-      else next.add(pid);
-      return next;
-    });
-  };
+  const activeProcessCount = useMemo(
+    () => processes.filter((p) => p.baseSec > 0 || p.subSteps.length > 0).length,
+    [processes]
+  );
+
+  const selectedProcess = useMemo(
+    () =>
+      activeNav === 'overview'
+        ? null
+        : processes.find((p) => p.processId === activeNav) ?? null,
+    [activeNav, processes]
+  );
+
+  const selectedProcessIndex = useMemo(
+    () =>
+      selectedProcess
+        ? processes.findIndex((p) => p.processId === selectedProcess.processId)
+        : -1,
+    [processes, selectedProcess]
+  );
+
+  const regTotalAllowSec = getAllowSecForMode(
+    activeMode,
+    regCalc.totalBaseSec,
+    regCalc.totalAllowByProcessSec,
+    regCalc.totalAllowByFinalSec
+  );
+  const smvTotalAllowSec = getAllowSecForMode(
+    activeMode,
+    smvCalc.totalBaseSec,
+    smvCalc.totalAllowByProcessSec,
+    smvCalc.totalAllowByFinalSec
+  );
 
   const renderAllowCell = (
     baseSec: number,
@@ -505,6 +534,18 @@ export function AssyDetailModal({
 
   const previewStar = hoverStar !== null ? hoverStar : draftDifficulty;
   const draftDifficultyPct = resolveDifficultyPercentage(draftDifficulty, difficultyMatrix);
+
+  const isAllowanceUnset =
+    params.allowanceMode === 'none' || (params.pfdAllowancePct ?? 0) <= 0;
+  const isDifficultyUnset = (params.difficultyRating ?? 0) <= 0;
+  const needsAllowanceOrDifficultyPrompt =
+    (isAllowanceUnset || isDifficultyUnset) && !configModalOpen;
+  const promptTitle =
+    isAllowanceUnset && isDifficultyUnset
+      ? 'Allowance & Kesulitan belum diisi'
+      : isAllowanceUnset
+      ? 'Allowance belum ditetapkan'
+      : 'Tingkat Kesulitan belum diisi';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 backdrop-blur-xs p-2 sm:p-4 print:hidden">
@@ -611,64 +652,33 @@ export function AssyDetailModal({
           </div>
         )}
 
-        {/* Tier 2: Calculation Variant & Translation Controls */}
+        {/* Tier 2: Clean Calculation Variant (REG / SMV) & Language Controls */}
         <div className="px-6 py-2 border-b border-slate-200 bg-slate-50/90 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
-          <div className="flex flex-wrap items-center gap-2.5">
-            {/* Result Variant Tabs: REG vs SMV */}
-            <div className="inline-flex items-center p-1 rounded-xl bg-slate-200/70 border border-slate-200">
-              <button
-                type="button"
-                onClick={() => setActiveVariant('reg')}
-                className={`px-3 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                  activeVariant === 'reg'
-                    ? 'bg-[#1E3A8A] text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {L.tabReg}
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveVariant('smv')}
-                className={`px-3 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                  activeVariant === 'smv'
-                    ? 'bg-[#047857] text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {L.tabSmv}
-              </button>
-            </div>
-
-            {/* Active Allowance & Difficulty Summary Chip */}
-            <div className="inline-flex flex-wrap items-center gap-1.5 text-xs text-slate-600">
-              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-slate-200 font-semibold text-slate-800">
-                <span>Metode Aktif:</span>
-                <span className="text-[#047857]">
-                  {getAllowanceModeLabel(activeMode, 'short')}
-                  {activeMode !== 'none' ? ` (+${params.pfdAllowancePct}%)` : ' (0%)'}
-                </span>
-              </span>
-              <span
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-mono-num font-semibold ${
-                  difficultyRating > 0
-                    ? 'bg-amber-50 border-amber-200 text-amber-800'
-                    : 'bg-white border-slate-200 text-slate-600'
-                }`}
-              >
-                <Star
-                  className={`w-3 h-3 ${
-                    difficultyRating > 0 ? 'fill-amber-400 text-amber-500' : 'text-slate-400'
-                  }`}
-                />
-                <span>
-                  {difficultyRating.toFixed(1)} ★ (+{difficultyPct.toFixed(2)}%)
-                </span>
-              </span>
-            </div>
+          <div className="inline-flex items-center p-1 rounded-xl bg-slate-200/70 border border-slate-200">
+            <button
+              type="button"
+              onClick={() => setActiveVariant('reg')}
+              className={`px-3 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                activeVariant === 'reg'
+                  ? 'bg-[#1E3A8A] text-white shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {L.tabReg}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveVariant('smv')}
+              className={`px-3 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                activeVariant === 'smv'
+                  ? 'bg-[#047857] text-white shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {L.tabSmv}
+            </button>
           </div>
 
-          {/* Translate Toggle: ID | EN | JP */}
           <div
             className="inline-flex items-center p-1 rounded-xl bg-slate-200/70 border border-slate-200"
             title="Terjemahkan Nama Subproses & Sub-Step"
@@ -691,342 +701,759 @@ export function AssyDetailModal({
           </div>
         </div>
 
-        {/* Header KPI Strip: Base Cycle | Base + Tingkat Kesulitan | Allowance (dari Base + Kesulitan) | CCT */}
-        <div className="px-6 py-3 bg-slate-50 border-b border-slate-200 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 shrink-0">
-          {/* Card 1: Pure Base Cycle */}
-          <div className="rounded-xl border border-slate-200 bg-white px-4 py-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-[11px] font-semibold text-slate-500">
-                {L.baseCycle} · {activeVariant.toUpperCase()}
-              </p>
-              <span className="text-[10px] font-mono-num text-slate-400">Dasar</span>
+        {/* Main Split Workspace: Left Navigation (~1/3) + Right Content Pane (~2/3) */}
+        <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden bg-[#f8fafc]">
+          {/* Left Navigation Sidebar */}
+          <aside className="w-full md:w-72 lg:w-[320px] xl:w-[340px] shrink-0 bg-white border-b md:border-b-0 md:border-r border-slate-200 flex flex-col min-h-0 max-h-[36vh] md:max-h-none">
+            <div className="p-3 border-b border-slate-100 shrink-0">
+              <button
+                type="button"
+                onClick={() => setActiveNav('overview')}
+                className={`w-full text-left px-3 py-2.5 rounded-xl border transition-all flex items-center justify-between gap-2.5 cursor-pointer ${
+                  activeNav === 'overview'
+                    ? 'bg-[#1E3A8A] border-[#1E3A8A] text-white shadow-xs'
+                    : 'bg-slate-50/70 border-slate-200 text-slate-800 hover:bg-slate-100'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                      activeNav === 'overview'
+                        ? 'bg-white/15 text-white'
+                        : 'bg-blue-50 text-[#1E3A8A]'
+                    }`}
+                  >
+                    <LayoutDashboard className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold truncate">
+                      {uiLang === 'jp'
+                        ? '概要 (Overview)'
+                        : uiLang === 'en'
+                        ? 'Overview & Summary'
+                        : 'Overview & Ringkasan'}
+                    </div>
+                    <div
+                      className={`text-[10px] truncate ${
+                        activeNav === 'overview' ? 'text-blue-100' : 'text-slate-500'
+                      }`}
+                    >
+                      {uiLang === 'jp'
+                        ? '計算結果・方式・難易度・REG/SMV'
+                        : uiLang === 'en'
+                        ? 'Results, method, difficulty & REG/SMV'
+                        : 'Hasil, metode, kesulitan & REG/SMV'}
+                    </div>
+                  </div>
+                </div>
+                <span
+                  className={`font-mono-num text-[11px] font-bold px-2 py-0.5 rounded-md shrink-0 ${
+                    activeNav === 'overview'
+                      ? 'bg-white/15 text-white'
+                      : 'bg-white border border-slate-200 text-[#047857]'
+                  }`}
+                >
+                  {(currentTotalAllowSec / 3600).toFixed(4)}
+                </span>
+              </button>
             </div>
-            <div className="flex items-baseline justify-between mt-1 gap-2">
-              <span className="text-lg font-bold font-mono-num text-slate-900">
-                {rawBaseSec.toFixed(2)}s
-              </span>
-              <span className="text-xs font-mono-num font-semibold text-slate-600">
-                {(rawBaseSec / 3600).toFixed(4)} UMH
-              </span>
-            </div>
-            <p className="text-[10px] text-slate-500 mt-0.5 truncate">
-              Sebelum tingkat kesulitan &amp; allowance
-            </p>
-          </div>
 
-          {/* Card 2: Base + Tingkat Kesulitan (and delta vs pure Base Cycle) */}
-          <div
-            className={`rounded-xl border px-4 py-2.5 transition-colors ${
-              difficultyRating > 0
-                ? 'bg-amber-50/60 border-amber-300'
-                : 'bg-white border-slate-200'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-[11px] font-semibold text-slate-700 truncate">
-                {L.basePlusDiff}
-              </p>
-              <span className="text-[10px] font-mono-num font-bold text-amber-800 whitespace-nowrap">
-                {difficultyRating.toFixed(1)} ★ (+{difficultyPct.toFixed(2)}%)
+            <div className="px-3.5 pt-2.5 pb-1.5 flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-slate-400 shrink-0">
+              <span>
+                {uiLang === 'jp'
+                  ? `工程ステップ (${processes.length})`
+                  : uiLang === 'en'
+                  ? `Process Steps (${processes.length})`
+                  : `Step Item Proses (${processes.length})`}
+              </span>
+              <span className="font-mono-num text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded">
+                {activeProcessCount}{' '}
+                {uiLang === 'jp' ? '稼働' : uiLang === 'en' ? 'active' : 'aktif'}
               </span>
             </div>
-            <div className="flex items-baseline justify-between mt-1 gap-2">
-              <span className="text-lg font-bold font-mono-num text-slate-900">
-                {totalBaseSec.toFixed(2)}s
-              </span>
-              <span className="text-xs font-mono-num font-semibold text-slate-700">
-                {(totalBaseSec / 3600).toFixed(4)} UMH
-              </span>
-            </div>
-            <p className="text-[10px] font-mono-num text-amber-900 mt-0.5 truncate">
-              Selisih vs Base: +{diffDeltaSec.toFixed(2)}s (+{(diffDeltaSec / 3600).toFixed(4)} hr)
-            </p>
-          </div>
 
-          {/* Card 3: Allowance (computed from Base + Kesulitan, delta vs pure Base Cycle) */}
-          <div
-            className={`rounded-xl border px-4 py-2.5 transition-colors ${
-              activeMode !== 'none'
-                ? 'bg-emerald-50/70 border-emerald-300'
-                : 'bg-white border-slate-200'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-[11px] font-semibold text-slate-700 truncate">
-                {L.allowanceTitle} · {getAllowanceModeLabel(activeMode, 'short')}
-              </p>
-              <span className="text-[10px] font-mono-num font-bold text-[#047857] whitespace-nowrap">
-                {activeMode === 'none' ? '0%' : `+${params.pfdAllowancePct}%`}
-              </span>
-            </div>
-            <div className="flex items-baseline justify-between mt-1 gap-2">
-              <span className="text-lg font-bold font-mono-num text-[#047857]">
-                {currentTotalAllowSec.toFixed(2)}s
-              </span>
-              <span className="text-xs font-mono-num font-semibold text-[#047857]">
-                {(currentTotalAllowSec / 3600).toFixed(4)} UMH
-              </span>
-            </div>
-            <p className="text-[10px] font-mono-num text-emerald-800 mt-0.5 truncate">
-              Selisih vs Base: +{allowDeltaVsRawBaseSec.toFixed(2)}s (+
-              {(allowDeltaVsRawBaseSec / 3600).toFixed(4)} hr)
-            </p>
-          </div>
+            <nav
+              aria-label="Daftar Step Item Proses"
+              className="flex-1 min-h-0 overflow-y-auto px-2.5 pb-3 space-y-1"
+            >
+              {processes.map((proc) => {
+                const allowSec = getAllowSecForMode(
+                  activeMode,
+                  proc.baseSec,
+                  proc.allowByProcessSec,
+                  proc.allowByFinalSec
+                );
+                const isSelected = activeNav === proc.processId;
+                const isActiveStep = proc.baseSec > 0 || proc.subSteps.length > 0;
+                const displayName = translateProcessName(
+                  proc.processId,
+                  proc.processName,
+                  proc.jpName,
+                  uiLang
+                );
 
-          {/* Card 4: Master CCT & REG/SMV comparison */}
-          <div className="rounded-xl bg-white border border-slate-200 px-4 py-2.5">
-            <p className="text-[11px] font-semibold text-slate-500">{L.cctCardTitle}</p>
-            <div className="flex items-baseline justify-between mt-1 gap-2">
-              <span className="text-base font-bold font-mono-num text-slate-900">
-                {params.masterCct} CCT · {workingRecord.ppcsList.length} {L.circuitsUnit}
-              </span>
-            </div>
-            <p className="text-[10px] font-mono-num text-slate-500 mt-0.5 truncate">
-              {activeVariant === 'reg'
-                ? `SMV Base ${(smvCalc.totalBaseSec / 3600).toFixed(4)} hr`
-                : `REG Base ${(regCalc.totalBaseSec / 3600).toFixed(4)} hr`}{' '}
-              · LOT {effectiveLot}
-            </p>
-          </div>
-        </div>
+                return (
+                  <button
+                    key={proc.processId}
+                    type="button"
+                    onClick={() => setActiveNav(proc.processId)}
+                    className={`w-full text-left px-2.5 py-2 rounded-xl border transition-all flex items-center gap-2.5 cursor-pointer ${
+                      isSelected
+                        ? 'bg-blue-50/90 border-[#1E3A8A]/40 text-slate-900 ring-1 ring-[#1E3A8A]/20'
+                        : isActiveStep
+                        ? 'bg-white border-transparent hover:bg-slate-50 hover:border-slate-200 text-slate-800'
+                        : 'bg-transparent border-transparent hover:bg-slate-50 text-slate-400'
+                    }`}
+                  >
+                    <span
+                      className={`w-6 h-6 rounded-lg text-[11px] font-mono-num font-bold flex items-center justify-center shrink-0 ${
+                        isSelected
+                          ? 'bg-[#1E3A8A] text-white'
+                          : isActiveStep
+                          ? 'bg-slate-100 text-slate-700'
+                          : 'bg-slate-100/60 text-slate-400'
+                      }`}
+                    >
+                      {proc.processId}
+                    </span>
 
-        {/* Main 1-Language Table with FROZEN Sticky Column Header */}
-        <div className="flex-1 min-h-0 px-6 py-4 bg-[#f8fafc] flex flex-col overflow-hidden">
-          <div className="flex-1 min-h-0 overflow-auto rounded-2xl border border-slate-200 bg-white shadow-xs">
-            <table className="w-full text-left border-collapse min-w-[980px]">
-              <thead>
-                <tr className="text-white text-[11px] font-semibold">
-                  <th className="sticky top-0 z-20 bg-slate-900 py-3 px-3 w-10 text-center">
-                    {L.colNo}
-                  </th>
-                  <th className="sticky top-0 z-20 bg-slate-900 py-3 px-3">{L.colProcess}</th>
-                  <th className="sticky top-0 z-20 bg-slate-900 py-3 px-3 text-right">
-                    {L.colBaseSec}
-                  </th>
-                  <th className="sticky top-0 z-20 bg-[#064E3B] py-3 px-3 text-right">
-                    {L.colAllowSec}
-                  </th>
-                  <th className="sticky top-0 z-20 bg-slate-900 py-3 px-3 text-right">
-                    {L.colBaseMin}
-                  </th>
-                  <th className="sticky top-0 z-20 bg-[#064E3B] py-3 px-3 text-right">
-                    {L.colAllowMin}
-                  </th>
-                  <th className="sticky top-0 z-20 bg-slate-900 py-3 px-3 text-right">
-                    {L.colBaseHour}
-                  </th>
-                  <th className="sticky top-0 z-20 bg-[#064E3B] py-3 px-3 text-right">
-                    {L.colAllowHour}
-                  </th>
-                  <th className="sticky top-0 z-20 bg-slate-900 py-3 px-3">{L.colNotes}</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 text-xs">
-                {processes.map((proc) => {
-                  const allowSec = getAllowSecForMode(
-                    activeMode,
-                    proc.baseSec,
-                    proc.allowByProcessSec,
-                    proc.allowByFinalSec
-                  );
-                  const hasSubs = proc.subSteps.length > 0;
-                  const isExpanded = expandedIds.has(proc.processId);
-                  const displayName = translateProcessName(
-                    proc.processId,
-                    proc.processName,
-                    proc.jpName,
-                    uiLang
-                  );
-                  const displayNote = translateSummaryNote(proc.summaryNote, uiLang);
-
-                  return (
-                    <Fragment key={proc.processId}>
-                      <tr
-                        onClick={() => toggleProcessDrawer(proc.processId, hasSubs)}
-                        className={`transition-colors ${
-                          hasSubs
-                            ? 'cursor-pointer hover:bg-slate-50'
-                            : 'text-slate-400 bg-slate-50/50'
+                    <div className="flex-1 min-w-0">
+                      <div
+                        className={`text-xs truncate ${
+                          isSelected
+                            ? 'font-bold text-[#1E3A8A]'
+                            : isActiveStep
+                            ? 'font-semibold text-slate-800'
+                            : 'font-medium text-slate-400'
                         }`}
                       >
-                        <td className="py-3 px-3 text-center font-mono-num font-semibold text-slate-500">
-                          {proc.processId}
-                        </td>
-                        <td className="py-3 px-3">
-                          <div className="flex items-center gap-2">
-                            {hasSubs ? (
-                              isExpanded ? (
-                                <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
-                              ) : (
-                                <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                              )
-                            ) : (
-                              <span className="w-4 h-4 shrink-0" />
-                            )}
-                            <span
-                              className={`text-[13px] ${
-                                proc.baseSec > 0
-                                  ? 'font-semibold text-slate-900'
-                                  : 'font-medium text-slate-500'
-                              }`}
-                            >
-                              {displayName}
+                        {displayName}
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[10px] font-mono-num mt-0.5">
+                        <span
+                          className={
+                            isActiveStep ? 'text-emerald-700 font-semibold' : 'text-slate-400'
+                          }
+                        >
+                          {allowSec.toFixed(2)} {L.secUnit}
+                        </span>
+                        {proc.subSteps.length > 0 && (
+                          <span className="text-slate-400">
+                            · {proc.subSteps.length} sub
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <ChevronRight
+                      className={`w-3.5 h-3.5 shrink-0 transition-transform ${
+                        isSelected ? 'text-[#1E3A8A] translate-x-0.5' : 'text-slate-300'
+                      }`}
+                    />
+                  </button>
+                );
+              })}
+            </nav>
+          </aside>
+
+          {/* Right 2/3 Content Pane */}
+          <section className="flex-1 min-w-0 min-h-0 overflow-y-auto p-4 sm:p-6">
+            {activeNav === 'overview' || !selectedProcess ? (
+              <div className="space-y-5 max-w-5xl mx-auto">
+                {/* Section 1: KPI Summary Cards */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  {/* Card 1: Pure Base Cycle */}
+                  <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-slate-500">
+                        {L.baseCycle} · {activeVariant.toUpperCase()}
+                      </p>
+                      <span className="text-[10px] font-mono-num px-2 py-0.5 rounded-md bg-slate-100 text-slate-500 font-semibold">
+                        Dasar
+                      </span>
+                    </div>
+                    <div className="flex items-baseline justify-between mt-2 gap-2">
+                      <span className="text-2xl font-bold font-mono-num text-slate-900">
+                        {rawBaseSec.toFixed(2)}s
+                      </span>
+                      <span className="text-sm font-mono-num font-bold text-slate-700">
+                        {(rawBaseSec / 3600).toFixed(4)} UMH
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Sebelum tingkat kesulitan &amp; allowance ({(rawBaseSec / 60).toFixed(2)}{' '}
+                      {L.minUnit})
+                    </p>
+                  </div>
+
+                  {/* Card 2: Base + Tingkat Kesulitan */}
+                  <div
+                    className={`rounded-2xl border p-4 shadow-xs transition-colors ${
+                      difficultyRating > 0
+                        ? 'bg-amber-50/60 border-amber-300'
+                        : 'bg-white border-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-slate-700">{L.basePlusDiff}</p>
+                      <span className="inline-flex items-center gap-1 text-[11px] font-mono-num font-bold text-amber-800 bg-amber-100/80 px-2 py-0.5 rounded-md">
+                        <Star
+                          className={`w-3 h-3 ${
+                            difficultyRating > 0
+                              ? 'fill-amber-400 text-amber-500'
+                              : 'text-slate-400'
+                          }`}
+                        />
+                        {difficultyRating.toFixed(1)} ★ (+{difficultyPct.toFixed(2)}%)
+                      </span>
+                    </div>
+                    <div className="flex items-baseline justify-between mt-2 gap-2">
+                      <span className="text-2xl font-bold font-mono-num text-slate-900">
+                        {totalBaseSec.toFixed(2)}s
+                      </span>
+                      <span className="text-sm font-mono-num font-bold text-slate-800">
+                        {(totalBaseSec / 3600).toFixed(4)} UMH
+                      </span>
+                    </div>
+                    <p className="text-[11px] font-mono-num text-amber-900 mt-1">
+                      Selisih vs Base: +{diffDeltaSec.toFixed(2)}s (+
+                      {(diffDeltaSec / 3600).toFixed(4)} hr)
+                    </p>
+                  </div>
+
+                  {/* Card 3: Allowance */}
+                  <div
+                    className={`rounded-2xl border p-4 shadow-xs transition-colors ${
+                      activeMode !== 'none'
+                        ? 'bg-emerald-50/70 border-emerald-300'
+                        : 'bg-white border-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-slate-700">
+                        {L.allowanceTitle} · {getAllowanceModeLabel(activeMode, 'short')}
+                      </p>
+                      <span className="text-[11px] font-mono-num font-bold text-[#047857] bg-emerald-100/80 px-2 py-0.5 rounded-md">
+                        {activeMode === 'none' ? '0%' : `+${params.pfdAllowancePct}%`}
+                      </span>
+                    </div>
+                    <div className="flex items-baseline justify-between mt-2 gap-2">
+                      <span className="text-2xl font-bold font-mono-num text-[#047857]">
+                        {currentTotalAllowSec.toFixed(2)}s
+                      </span>
+                      <span className="text-sm font-mono-num font-bold text-[#047857]">
+                        {(currentTotalAllowSec / 3600).toFixed(4)} UMH
+                      </span>
+                    </div>
+                    <p className="text-[11px] font-mono-num text-emerald-800 mt-1">
+                      Selisih vs Base: +{allowDeltaVsRawBaseSec.toFixed(2)}s (+
+                      {(allowDeltaVsRawBaseSec / 3600).toFixed(4)} hr)
+                    </p>
+                  </div>
+
+                  {/* Card 4: Master CCT & PPCS */}
+                  <div className="rounded-2xl bg-white border border-slate-200 p-4 shadow-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-slate-500">{L.cctCardTitle}</p>
+                      <span className="text-[11px] font-mono-num font-semibold text-slate-600 bg-slate-100 px-2 py-0.5 rounded-md">
+                        LOT {effectiveLot}
+                      </span>
+                    </div>
+                    <div className="flex items-baseline justify-between mt-2 gap-2">
+                      <span className="text-2xl font-bold font-mono-num text-slate-900">
+                        {params.masterCct} CCT
+                      </span>
+                      <span className="text-sm font-mono-num font-semibold text-slate-700">
+                        {workingRecord.ppcsList.length} {L.circuitsUnit}
+                      </span>
+                    </div>
+                    <p className="text-[11px] font-mono-num text-slate-500 mt-1">
+                      {activeProcessCount} / {processes.length} proses aktif ·{' '}
+                      {(currentTotalAllowSec / 60).toFixed(2)} {L.minUnit}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Section 2: REG vs SMV Comparison */}
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs">
+                  <div className="flex items-center justify-between gap-2 mb-3.5">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">
+                        Perbandingan Hasil REG vs SMV
+                      </h3>
+                      <p className="text-[11px] text-slate-500">
+                        Klik salah satu kartu untuk mengganti mode tampilan tabel proses
+                      </p>
+                    </div>
+                    <span className="text-[11px] font-mono-num font-semibold text-slate-500">
+                      Selisih: {(Math.abs(regTotalAllowSec - smvTotalAllowSec) / 3600).toFixed(4)}{' '}
+                      UMH
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setActiveVariant('reg')}
+                      className={`text-left rounded-xl border p-3.5 transition-all cursor-pointer ${
+                        activeVariant === 'reg'
+                          ? 'bg-blue-50/70 border-[#1E3A8A] ring-1 ring-[#1E3A8A]/20'
+                          : 'bg-slate-50/60 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-[#1E3A8A]">{L.tabReg}</span>
+                        {activeVariant === 'reg' && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#1E3A8A] text-white">
+                            Aktif
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-2.5 grid grid-cols-3 gap-2 font-mono-num">
+                        <div>
+                          <div className="text-[10px] text-slate-500">Base</div>
+                          <div className="text-xs font-bold text-slate-900">
+                            {regCalc.totalBaseSec.toFixed(2)}s
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-500">Allow</div>
+                          <div className="text-xs font-bold text-[#047857]">
+                            {regTotalAllowSec.toFixed(2)}s
+                          </div>
+                        </div>
+                        <div className="text-right">
+                          <div className="text-[10px] text-slate-500">UMH (Hr)</div>
+                          <div className="text-xs font-bold text-[#1E3A8A]">
+                            {(regTotalAllowSec / 3600).toFixed(4)}
+                          </div>
+                        </div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveVariant('smv')}
+                      className={`text-left rounded-xl border p-3.5 transition-all cursor-pointer ${
+                        activeVariant === 'smv'
+                          ? 'bg-emerald-50/70 border-[#047857] ring-1 ring-[#047857]/20'
+                          : 'bg-slate-50/60 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-[#047857]">{L.tabSmv}</span>
+                        {activeVariant === 'smv' && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#047857] text-white">
+                            Aktif
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-2.5 grid grid-cols-3 gap-2 font-mono-num">
+                        <div>
+                          <div className="text-[10px] text-slate-500">Base</div>
+                          <div className="text-xs font-bold text-slate-900">
+                            {smvCalc.totalBaseSec.toFixed(2)}s
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-500">Allow</div>
+                          <div className="text-xs font-bold text-[#047857]">
+                            {smvTotalAllowSec.toFixed(2)}s
+                          </div>
+                        </div>
+                        <div className="text-right">
+                          <div className="text-[10px] text-slate-500">UMH (Hr)</div>
+                          <div className="text-xs font-bold text-[#047857]">
+                            {(smvTotalAllowSec / 3600).toFixed(4)}
+                          </div>
+                        </div>
+                      </div>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Section 3: Active Method, Difficulty, Insert Ratio & Input Metadata */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  {/* Active Calculation Settings */}
+                  <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-bold text-slate-900">
+                        Metode Aktif &amp; Parameter Kalkulasi
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={openConfigModal}
+                        className="text-[11px] font-semibold text-[#1E3A8A] hover:underline cursor-pointer"
+                      >
+                        Ubah
+                      </button>
+                    </div>
+
+                    <dl className="divide-y divide-slate-100 text-xs">
+                      <div className="py-2 flex items-center justify-between gap-3">
+                        <dt className="text-slate-500">Metode Allowance</dt>
+                        <dd className="font-semibold text-slate-900 text-right">
+                          {getAllowanceModeLabel(activeMode, 'numbered')}
+                        </dd>
+                      </div>
+                      <div className="py-2 flex items-center justify-between gap-3">
+                        <dt className="text-slate-500">Persentase PFD</dt>
+                        <dd className="font-mono-num font-bold text-[#047857]">
+                          {activeMode === 'none' ? '0%' : `+${params.pfdAllowancePct}%`}
+                        </dd>
+                      </div>
+                      <div className="py-2 flex items-center justify-between gap-3">
+                        <dt className="text-slate-500">Tingkat Kesulitan</dt>
+                        <dd className="font-mono-num font-bold text-amber-800 flex items-center gap-1">
+                          <Star
+                            className={`w-3.5 h-3.5 ${
+                              difficultyRating > 0
+                                ? 'fill-amber-400 text-amber-500'
+                                : 'text-slate-400'
+                            }`}
+                          />
+                          <span>
+                            {difficultyRating.toFixed(1)} ★ (+{difficultyPct.toFixed(2)}%)
+                          </span>
+                        </dd>
+                      </div>
+                      <div className="py-2 flex items-center justify-between gap-3">
+                        <dt className="text-slate-500">Rasio Terminal Insert</dt>
+                        <dd className="font-mono-num font-semibold text-[#1E3A8A]">
+                          {typeof params.housingInsertRatioPct === 'number'
+                            ? `${params.housingInsertRatioPct}% Housing / ${
+                                100 - params.housingInsertRatioPct
+                              }% Asm`
+                            : '100% Housing / 0% Asm'}
+                        </dd>
+                      </div>
+                    </dl>
+                  </div>
+
+                  {/* Assy & Input Metadata */}
+                  <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-3">
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Informasi Assy &amp; Data Sumber
+                    </h3>
+
+                    <dl className="divide-y divide-slate-100 text-xs">
+                      <div className="py-2 flex items-center justify-between gap-3">
+                        <dt className="text-slate-500">Nomor Assy &amp; Customer</dt>
+                        <dd className="font-mono-num font-bold text-slate-900 text-right">
+                          {params.assyNo} · {params.customer || '-'}
+                        </dd>
+                      </div>
+                      <div className="py-2 flex items-center justify-between gap-3">
+                        <dt className="text-slate-500">LOT Produksi (Efektif)</dt>
+                        <dd className="font-mono-num font-semibold text-slate-800">
+                          {params.lot} (Efektif: {effectiveLot})
+                        </dd>
+                      </div>
+                      <div className="py-2 flex items-center justify-between gap-3">
+                        <dt className="text-slate-500">Penginput / Terakhir Diubah</dt>
+                        <dd className="font-medium text-slate-800 text-right">
+                          {creatorLabel}
+                          {updaterLabel ? ` (Diubah: ${updaterLabel})` : ''}
+                        </dd>
+                      </div>
+                      <div className="py-2 flex items-center justify-between gap-3">
+                        <dt className="text-slate-500">Komponen Terbaca</dt>
+                        <dd className="font-mono-num font-semibold text-slate-700 text-right">
+                          PPCS {workingRecord.ppcsList.length} · Part {workingRecord.partList.length}{' '}
+                          · COT {workingRecord.assemblyCotList?.length ?? 0} · Asm{' '}
+                          {workingRecord.assemblyComponents.markerQty +
+                            workingRecord.assemblyComponents.spotTapeQty +
+                            workingRecord.assemblyComponents.namePlateQty +
+                            workingRecord.assemblyComponents.clipQty +
+                            workingRecord.assemblyComponents.clampQty}{' '}
+                          pcs
+                        </dd>
+                      </div>
+                    </dl>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              /* Selected Step Process Table View */
+              (() => {
+                const proc = selectedProcess;
+                const procAllowSec = getAllowSecForMode(
+                  activeMode,
+                  proc.baseSec,
+                  proc.allowByProcessSec,
+                  proc.allowByFinalSec
+                );
+                const procDisplayName = translateProcessName(
+                  proc.processId,
+                  proc.processName,
+                  proc.jpName,
+                  uiLang
+                );
+                const procDisplayNote = translateSummaryNote(proc.summaryNote, uiLang);
+                const prevProc =
+                  selectedProcessIndex > 0 ? processes[selectedProcessIndex - 1] : null;
+                const nextProc =
+                  selectedProcessIndex >= 0 && selectedProcessIndex < processes.length - 1
+                    ? processes[selectedProcessIndex + 1]
+                    : null;
+                const sharePct =
+                  currentTotalAllowSec > 0 ? (procAllowSec / currentTotalAllowSec) * 100 : 0;
+
+                return (
+                  <div className="space-y-4">
+                    {/* Process Header Card */}
+                    <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="inline-flex items-center px-2.5 py-0.5 rounded-lg bg-[#1E3A8A] text-white font-mono-num text-xs font-bold">
+                              Proses #{proc.processId}
+                            </span>
+                            <span className="text-xs font-mono-num text-slate-500">
+                              {activeVariant.toUpperCase()} · {proc.subSteps.length} sub-step
+                            </span>
+                            <span className="inline-flex items-center gap-1 text-xs font-mono-num font-semibold text-[#047857] bg-emerald-50 px-2 py-0.5 rounded-md">
+                              <Clock className="w-3 h-3" />
+                              {sharePct.toFixed(1)}% dari total
                             </span>
                           </div>
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono-num font-bold text-slate-800">
-                          {proc.baseSec.toFixed(2)}
-                        </td>
-                        <td className="py-3 px-3 text-right bg-emerald-50/50">
-                          {renderAllowCell(proc.baseSec, allowSec, 1, 2, 2, L.secUnit, true)}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono-num font-bold text-slate-800">
-                          {(proc.baseSec / 60).toFixed(2)}
-                        </td>
-                        <td className="py-3 px-3 text-right bg-emerald-50/50">
-                          {renderAllowCell(proc.baseSec, allowSec, 60, 2, 4, L.minUnit)}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono-num font-bold text-slate-800">
-                          {(proc.baseSec / 3600).toFixed(4)}
-                        </td>
-                        <td className="py-3 px-3 text-right bg-emerald-50/50">
-                          {renderAllowCell(proc.baseSec, allowSec, 3600, 4, 6, L.hrUnit)}
-                        </td>
-                        <td className="py-3 px-3 text-[11px] text-slate-600 max-w-[260px]">
-                          {displayNote}
-                        </td>
-                      </tr>
+                          <h3 className="text-base sm:text-lg font-bold text-slate-900 mt-1.5">
+                            {procDisplayName}
+                          </h3>
+                          {procDisplayNote && (
+                            <p className="text-xs text-slate-600 mt-1">{procDisplayNote}</p>
+                          )}
+                        </div>
 
-                      {/* Sub-Step Drawer */}
-                      {isExpanded && hasSubs && (
-                        <tr className="bg-slate-50/90">
-                          <td colSpan={9} className="p-0">
-                            <div className="px-8 py-3 border-y border-slate-200/80">
-                              <table className="w-full text-left border-collapse">
-                                <thead>
-                                  <tr className="text-[11px] font-semibold text-slate-500 border-b border-slate-200/80">
-                                    <th className="py-1.5 px-2">{L.subStage}</th>
-                                    <th className="py-1.5 px-2">{L.subName}</th>
-                                    <th className="py-1.5 px-2">{L.subBasis}</th>
-                                    <th className="py-1.5 px-2 text-right">{L.subQty}</th>
-                                    <th className="py-1.5 px-2 text-right">{L.subRate}</th>
-                                    <th className="py-1.5 px-2 text-right">{L.colBaseSec}</th>
-                                    <th className="py-1.5 px-2 text-right text-emerald-800">
-                                      {L.colAllowSec}
-                                    </th>
-                                    <th className="py-1.5 px-2 text-right">{L.colBaseMin}</th>
-                                    <th className="py-1.5 px-2 text-right text-emerald-800">
-                                      {L.colAllowMin}
-                                    </th>
-                                    <th className="py-1.5 px-2 text-right">{L.colBaseHour}</th>
-                                    <th className="py-1.5 px-2 text-right text-emerald-800">
-                                      {L.colAllowHour}
-                                    </th>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setActiveNav('overview')}
+                            className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                          >
+                            Overview
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!prevProc}
+                            onClick={() => prevProc && setActiveNav(prevProc.processId)}
+                            className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                            title="Proses sebelumnya"
+                          >
+                            <ChevronLeft className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!nextProc}
+                            onClick={() => nextProc && setActiveNav(nextProc.processId)}
+                            className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                            title="Proses berikutnya"
+                          >
+                            <ChevronRight className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Process Metric Strip */}
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mt-4 pt-3.5 border-t border-slate-100 font-mono-num">
+                        <div className="rounded-xl bg-slate-50 px-3 py-2">
+                          <div className="text-[10px] font-semibold text-slate-500">
+                            {L.colBaseSec}
+                          </div>
+                          <div className="text-sm font-bold text-slate-900 mt-0.5">
+                            {proc.baseSec.toFixed(2)} {L.secUnit}
+                          </div>
+                        </div>
+                        <div className="rounded-xl bg-emerald-50/70 border border-emerald-200/70 px-3 py-2">
+                          <div className="text-[10px] font-semibold text-emerald-800">
+                            {L.colAllowSec}
+                          </div>
+                          <div className="text-sm font-bold text-[#047857] mt-0.5">
+                            {procAllowSec.toFixed(2)} {L.secUnit}
+                          </div>
+                        </div>
+                        <div className="rounded-xl bg-slate-50 px-3 py-2">
+                          <div className="text-[10px] font-semibold text-slate-500">
+                            {L.colBaseHour}
+                          </div>
+                          <div className="text-sm font-bold text-slate-900 mt-0.5">
+                            {(proc.baseSec / 3600).toFixed(4)} {L.hrUnit}
+                          </div>
+                        </div>
+                        <div className="rounded-xl bg-emerald-50/70 border border-emerald-200/70 px-3 py-2">
+                          <div className="text-[10px] font-semibold text-emerald-800">
+                            {L.colAllowHour}
+                          </div>
+                          <div className="text-sm font-bold text-[#047857] mt-0.5">
+                            {(procAllowSec / 3600).toFixed(4)} {L.hrUnit}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Dedicated Process Breakdown Table */}
+                    <div className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
+                      {proc.subSteps.length > 0 ? (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left border-collapse min-w-[880px]">
+                            <thead>
+                              <tr className="text-white text-[11px] font-semibold">
+                                <th className="bg-slate-900 py-3 px-3">{L.subStage}</th>
+                                <th className="bg-slate-900 py-3 px-3">{L.subName}</th>
+                                <th className="bg-slate-900 py-3 px-3">{L.subBasis}</th>
+                                <th className="bg-slate-900 py-3 px-3 text-right">{L.subQty}</th>
+                                <th className="bg-slate-900 py-3 px-3 text-right">{L.subRate}</th>
+                                <th className="bg-slate-900 py-3 px-3 text-right">
+                                  {L.colBaseSec}
+                                </th>
+                                <th className="bg-[#064E3B] py-3 px-3 text-right">
+                                  {L.colAllowSec}
+                                </th>
+                                <th className="bg-slate-900 py-3 px-3 text-right">
+                                  {L.colBaseMin}
+                                </th>
+                                <th className="bg-[#064E3B] py-3 px-3 text-right">
+                                  {L.colAllowMin}
+                                </th>
+                                <th className="bg-slate-900 py-3 px-3 text-right">
+                                  {L.colBaseHour}
+                                </th>
+                                <th className="bg-[#064E3B] py-3 px-3 text-right">
+                                  {L.colAllowHour}
+                                </th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-200/70 text-xs">
+                              {proc.subSteps.map((sub) => {
+                                const subAllowSec = getAllowSecForMode(
+                                  activeMode,
+                                  sub.baseSec,
+                                  sub.allowByProcessSec,
+                                  sub.allowByFinalSec
+                                );
+                                const subDiff = subAllowSec - sub.baseSec;
+
+                                return (
+                                  <tr key={sub.id} className="hover:bg-slate-50/80 transition-colors">
+                                    <td className="py-2.5 px-3 font-semibold text-blue-700 whitespace-nowrap">
+                                      {translateStage(sub.stage, uiLang)}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-slate-800">
+                                      {translateSubStepName(sub.name, uiLang)}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-slate-500">
+                                      {translateBasis(sub.basis, uiLang)}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono-num text-slate-700">
+                                      {sub.qty.toFixed(2)}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono-num text-slate-700">
+                                      {sub.rate.toFixed(2)}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono-num font-semibold text-slate-800">
+                                      {sub.baseSec.toFixed(3)}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono-num font-bold text-emerald-700 bg-emerald-50/40">
+                                      <div>{subAllowSec.toFixed(3)}</div>
+                                      <div className="text-[10px] font-normal text-slate-500">
+                                        (+{subDiff.toFixed(3)}s)
+                                      </div>
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono-num text-slate-700">
+                                      {(sub.baseSec / 60).toFixed(4)}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono-num font-bold text-emerald-700 bg-emerald-50/40">
+                                      <div>{(subAllowSec / 60).toFixed(4)}</div>
+                                      <div className="text-[10px] font-normal text-slate-500">
+                                        (+{(subDiff / 60).toFixed(5)}m)
+                                      </div>
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono-num text-slate-700">
+                                      {(sub.baseSec / 3600).toFixed(6)}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono-num font-bold text-emerald-700 bg-emerald-50/40">
+                                      <div>{(subAllowSec / 3600).toFixed(6)}</div>
+                                      <div className="text-[10px] font-normal text-slate-500">
+                                        (+{(subDiff / 3600).toFixed(6)}h)
+                                      </div>
+                                    </td>
                                   </tr>
-                                </thead>
-                                <tbody className="divide-y divide-slate-200/50 text-[11px]">
-                                  {proc.subSteps.map((sub) => {
-                                    const subAllowSec = getAllowSecForMode(
-                                      activeMode,
-                                      sub.baseSec,
-                                      sub.allowByProcessSec,
-                                      sub.allowByFinalSec
-                                    );
-                                    const subDiff = subAllowSec - sub.baseSec;
-
-                                    return (
-                                      <tr key={sub.id} className="hover:bg-white/70">
-                                        <td className="py-2 px-2 font-semibold text-blue-700">
-                                          {translateStage(sub.stage, uiLang)}
-                                        </td>
-                                        <td className="py-2 px-2 text-slate-800">
-                                          {translateSubStepName(sub.name, uiLang)}
-                                        </td>
-                                        <td className="py-2 px-2 text-slate-500">
-                                          {translateBasis(sub.basis, uiLang)}
-                                        </td>
-                                        <td className="py-2 px-2 text-right font-mono-num text-slate-600">
-                                          {sub.qty.toFixed(2)}
-                                        </td>
-                                        <td className="py-2 px-2 text-right font-mono-num text-slate-600">
-                                          {sub.rate.toFixed(2)}
-                                        </td>
-                                        <td className="py-2 px-2 text-right font-mono-num text-slate-700">
-                                          {sub.baseSec.toFixed(3)}
-                                        </td>
-                                        <td className="py-2 px-2 text-right font-mono-num font-bold text-emerald-700">
-                                          <div>{subAllowSec.toFixed(3)}</div>
-                                          <div className="text-[10px] font-normal text-slate-500">
-                                            (+{subDiff.toFixed(3)}s)
-                                          </div>
-                                        </td>
-                                        <td className="py-2 px-2 text-right font-mono-num text-slate-700">
-                                          {(sub.baseSec / 60).toFixed(4)}
-                                        </td>
-                                        <td className="py-2 px-2 text-right font-mono-num font-bold text-emerald-700">
-                                          <div>{(subAllowSec / 60).toFixed(4)}</div>
-                                          <div className="text-[10px] font-normal text-slate-500">
-                                            (+{(subDiff / 60).toFixed(5)}m)
-                                          </div>
-                                        </td>
-                                        <td className="py-2 px-2 text-right font-mono-num text-slate-700">
-                                          {(sub.baseSec / 3600).toFixed(6)}
-                                        </td>
-                                        <td className="py-2 px-2 text-right font-mono-num font-bold text-emerald-700">
-                                          <div>{(subAllowSec / 3600).toFixed(6)}</div>
-                                          <div className="text-[10px] font-normal text-slate-500">
-                                            (+{(subDiff / 3600).toFixed(6)}h)
-                                          </div>
-                                        </td>
-                                      </tr>
-                                    );
-                                  })}
-                                </tbody>
-                              </table>
-                            </div>
-                          </td>
-                        </tr>
+                                );
+                              })}
+                            </tbody>
+                            <tfoot>
+                              <tr className="bg-slate-100 border-t-2 border-slate-300 font-bold text-xs">
+                                <td colSpan={5} className="py-3 px-3 text-slate-900">
+                                  TOTAL PROSES #{proc.processId} ({procDisplayName})
+                                </td>
+                                <td className="py-3 px-3 text-right font-mono-num text-slate-900">
+                                  {proc.baseSec.toFixed(2)}
+                                </td>
+                                <td className="py-3 px-3 text-right bg-emerald-100/80">
+                                  {renderAllowCell(
+                                    proc.baseSec,
+                                    procAllowSec,
+                                    1,
+                                    2,
+                                    2,
+                                    L.secUnit,
+                                    true
+                                  )}
+                                </td>
+                                <td className="py-3 px-3 text-right font-mono-num text-slate-900">
+                                  {(proc.baseSec / 60).toFixed(2)}
+                                </td>
+                                <td className="py-3 px-3 text-right bg-emerald-100/80">
+                                  {renderAllowCell(
+                                    proc.baseSec,
+                                    procAllowSec,
+                                    60,
+                                    2,
+                                    4,
+                                    L.minUnit
+                                  )}
+                                </td>
+                                <td className="py-3 px-3 text-right font-mono-num text-slate-900">
+                                  {(proc.baseSec / 3600).toFixed(4)}
+                                </td>
+                                <td className="py-3 px-3 text-right bg-emerald-100/80">
+                                  {renderAllowCell(
+                                    proc.baseSec,
+                                    procAllowSec,
+                                    3600,
+                                    4,
+                                    6,
+                                    L.hrUnit
+                                  )}
+                                </td>
+                              </tr>
+                            </tfoot>
+                          </table>
+                        </div>
+                      ) : (
+                        <div className="p-6 text-center space-y-2">
+                          <div className="text-xs font-semibold text-slate-700">
+                            {proc.baseSec > 0
+                              ? `Proses #${proc.processId} dihitung langsung (${proc.baseSec.toFixed(
+                                  2
+                                )} ${L.secUnit})`
+                              : uiLang === 'jp'
+                              ? 'この工程には有効な細目作業がありません (0.00 秒)'
+                              : uiLang === 'en'
+                              ? 'No active sub-steps in this process for this Assy (0.00 sec).'
+                              : 'Tidak ada rincian sub-step aktif pada proses ini untuk Assy ini (0.00 dtk).'}
+                          </div>
+                          {procDisplayNote && (
+                            <p className="text-[11px] text-slate-500">{procDisplayNote}</p>
+                          )}
+                        </div>
                       )}
-                    </Fragment>
-                  );
-                })}
-              </tbody>
-              <tfoot>
-                <tr className="bg-slate-100 border-t-2 border-slate-300 font-bold text-xs">
-                  <td colSpan={2} className="py-3.5 px-4 text-slate-900">
-                    {L.totalLabel} ({activeVariant.toUpperCase()} ·{' '}
-                    {activeMode === 'none'
-                      ? '0. TANPA ALLOWANCE'
-                      : activeMode === 'by_final'
-                      ? '2. ALLOWANCE BY HASIL AKHIR'
-                      : '1. ALLOWANCE BY PROSES'}
-                    )
-                  </td>
-                  <td className="py-3.5 px-3 text-right font-mono-num text-slate-900">
-                    {totalBaseSec.toFixed(2)}
-                  </td>
-                  <td className="py-3.5 px-3 text-right bg-emerald-100/80">
-                    {renderAllowCell(totalBaseSec, currentTotalAllowSec, 1, 2, 2, L.secUnit, true)}
-                  </td>
-                  <td className="py-3.5 px-3 text-right font-mono-num text-slate-900">
-                    {(totalBaseSec / 60).toFixed(2)}
-                  </td>
-                  <td className="py-3.5 px-3 text-right bg-emerald-100/80">
-                    {renderAllowCell(totalBaseSec, currentTotalAllowSec, 60, 2, 4, L.minUnit)}
-                  </td>
-                  <td className="py-3.5 px-3 text-right font-mono-num text-slate-900">
-                    {(totalBaseSec / 3600).toFixed(4)}
-                  </td>
-                  <td className="py-3.5 px-3 text-right bg-emerald-100/80">
-                    {renderAllowCell(totalBaseSec, currentTotalAllowSec, 3600, 4, 6, L.hrUnit)}
-                  </td>
-                  <td className="py-3.5 px-3 font-mono-num text-slate-700">
-                    {params.masterCct} CCT · LOT {effectiveLot}
-                  </td>
-                </tr>
-              </tfoot>
-            </table>
-          </div>
+                    </div>
+                  </div>
+                );
+              })()
+            )}
+          </section>
         </div>
 
         {/* Sticky Bottom Action Footer: Tetapkan Allowance & Tingkat Kesulitan + Simpan / Konfirmasi Assy */}
@@ -1048,14 +1475,54 @@ export function AssyDetailModal({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              onClick={openConfigModal}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white border border-slate-300 text-xs font-semibold text-slate-800 hover:bg-slate-50 hover:border-[#1E3A8A] hover:text-[#1E3A8A] transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5 text-[#1E3A8A]" />
-              <span>Tetapkan Allowance &amp; Tingkat Kesulitan</span>
-            </button>
+            <div className="relative flex flex-wrap items-center gap-2.5">
+              {needsAllowanceOrDifficultyPrompt && (
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={openConfigModal}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      openConfigModal();
+                    }
+                  }}
+                  className="animate-float-pointer sm:absolute sm:right-full sm:top-1/2 sm:-translate-y-1/2 sm:mr-3.5 z-30 w-max max-w-[260px] cursor-pointer select-none"
+                >
+                  <div className="relative rounded-xl bg-[#1E3A8A] text-white px-3 py-2 shadow-xl border border-blue-400/40">
+                    <div className="flex items-center gap-2">
+                      <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping shrink-0" />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[11px] font-bold leading-snug text-white">
+                          {promptTitle}
+                        </p>
+                        <p className="text-[10px] text-blue-100 leading-snug">
+                          Klik tombol di samping untuk mengisi.
+                        </p>
+                      </div>
+                      <ArrowRight className="w-4 h-4 text-amber-300 shrink-0" />
+                    </div>
+                    <span
+                      aria-hidden="true"
+                      className="hidden sm:block absolute top-1/2 -translate-y-1/2 -right-1.5 w-3 h-3 rotate-45 bg-[#1E3A8A] border-t border-r border-blue-400/40"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={openConfigModal}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white border text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                  needsAllowanceOrDifficultyPrompt
+                    ? 'border-[#1E3A8A] text-[#1E3A8A] ring-2 ring-amber-400/70 shadow-sm hover:bg-blue-50/40'
+                    : 'border-slate-300 text-slate-800 hover:bg-slate-50 hover:border-[#1E3A8A] hover:text-[#1E3A8A]'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[#1E3A8A]" />
+                <span>Tetapkan Allowance &amp; Tingkat Kesulitan</span>
+              </button>
+            </div>
 
             {onSaveRecord && (
               <button
@@ -1347,7 +1814,7 @@ export function AssyDetailModal({
       {/* Cancel Operation Confirmation Modal */}
       {showCancelConfirm && (
         <div className="fixed inset-0 z-[75] flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden">
+          <div className="w-full max-w-lg rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-200 flex items-center gap-3">
               <div className="w-9 h-9 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
                 <AlertTriangle className="w-4 h-4" />
@@ -1356,29 +1823,46 @@ export function AssyDetailModal({
                 <h3 className="text-sm font-bold text-slate-900">Batalkan Operasi?</h3>
                 <p className="text-xs text-slate-600 mt-0.5">
                   {isDraftPreview
-                    ? `Hasil kalkulasi Assy "${params.assyNo}" belum disimpan ke database. Yakin ingin membatalkan?`
-                    : `Perubahan Allowance / Tingkat Kesulitan pada "${params.assyNo}" belum disimpan. Yakin ingin membuang perubahan?`}
+                    ? `Hasil kalkulasi Assy "${params.assyNo}" belum disimpan ke database. Pilih Save Instead jika ingin langsung menyimpannya.`
+                    : `Perubahan Allowance / Tingkat Kesulitan pada "${params.assyNo}" belum disimpan. Pilih Save Instead jika ingin langsung menyimpannya.`}
                 </p>
               </div>
             </div>
-            <div className="px-5 py-3.5 bg-slate-50 flex items-center justify-end gap-2">
+            <div className="px-5 py-3.5 bg-slate-50 flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
+                disabled={isSaving}
                 onClick={() => setShowCancelConfirm(false)}
-                className="px-4 py-2 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 cursor-pointer whitespace-nowrap"
               >
                 Kembali
               </button>
               <button
                 type="button"
+                disabled={isSaving}
                 onClick={() => {
                   setShowCancelConfirm(false);
                   onClose();
                 }}
-                className="px-4 py-2 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-700 cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-700 disabled:opacity-50 cursor-pointer whitespace-nowrap"
               >
                 Ya, Batalkan &amp; Tutup
               </button>
+              {onSaveRecord && (isDraftPreview || hasPendingChanges) && (
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={() => void handleSavePrimary()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#047857] text-white text-xs font-semibold hover:bg-[#065F46] disabled:opacity-50 cursor-pointer whitespace-nowrap shadow-xs"
+                >
+                  {isSaving ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Save className="w-3.5 h-3.5" />
+                  )}
+                  <span>{isSaving ? 'Menyimpan...' : 'Save Instead'}</span>
+                </button>
+              )}
             </div>
           </div>
         </div>

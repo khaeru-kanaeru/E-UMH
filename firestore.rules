@@ -72,6 +72,9 @@ service cloud.firestore {
           'pendingMasterSync',
           'updatedByUid',
           'updatedByName',
+          'catalogRevision',
+          'catalogReady',
+          'catalogShardCount',
           'createdAt',
           'updatedAt'
         ])
@@ -79,6 +82,9 @@ service cloud.firestore {
         && (!('pendingMasterSync' in data) || data.pendingMasterSync is bool)
         && (!('updatedByUid' in data) || isValidId(data.updatedByUid))
         && (!('updatedByName' in data) || (data.updatedByName is string && data.updatedByName.size() <= 120))
+        && (!('catalogRevision' in data) || (data.catalogRevision is string && data.catalogRevision.size() <= 64))
+        && (!('catalogReady' in data) || data.catalogReady is bool)
+        && (!('catalogShardCount' in data) || (data.catalogShardCount is number && data.catalogShardCount >= 0 && data.catalogShardCount <= 1000))
         && data.params is list && data.params.size() <= 300
         && (data.params.size() == 0 || data.params[0] is map)
         && data.acMatrixMap is map
@@ -90,6 +96,37 @@ service cloud.firestore {
         && (data.autoCutList.size() == 0 || data.autoCutList[0] is map)
         && data.feederList is list && data.feederList.size() <= 2000
         && (data.feederList.size() == 0 || data.feederList[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAssyCatalogShard(data) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'shardIndex',
+          'revision',
+          'entries',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'shardIndex',
+          'revision',
+          'entries',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.shardIndex is number && data.shardIndex >= 0 && data.shardIndex <= 1000
+        && data.revision is string && data.revision.size() <= 64
+        && data.entries is list && data.entries.size() <= 1200
+        && (data.entries.size() == 0 || data.entries[0] is map)
+        && (!('updatedByUid' in data) || isValidId(data.updatedByUid))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -295,9 +332,42 @@ service cloud.firestore {
           'pendingMasterSync',
           'updatedByUid',
           'updatedByName',
+          'catalogRevision',
+          'catalogReady',
+          'catalogShardCount',
           'updatedAt'
         ]);
       allow delete: if false;
+    }
+
+    // Collection 2b: assyCatalog/{shardId} (sharded lightweight summary catalog for low-read browsing)
+    match /assyCatalog/{shardId} {
+      allow get: if isSignedIn() && isValidId(shardId);
+      allow list: if isSignedIn();
+      allow create: if isSignedIn()
+        && isValidId(shardId)
+        && isValidAssyCatalogShard(incoming())
+        && incoming().id == shardId
+        && incoming().ownerId == request.auth.uid
+        && (!('updatedByUid' in incoming()) || incoming().updatedByUid == request.auth.uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(shardId)
+        && isValidAssyCatalogShard(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && (!('updatedByUid' in incoming()) || incoming().updatedByUid == request.auth.uid)
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'shardIndex',
+          'revision',
+          'entries',
+          'updatedByUid',
+          'updatedAt'
+        ]);
+      allow delete: if isSignedIn() && isValidId(shardId);
     }
 
     // Collection 3: assyRecords/{recordId} (shared across all verified Google accounts)

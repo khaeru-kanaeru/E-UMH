@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { User, onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
-import { DocumentData, QueryDocumentSnapshot } from 'firebase/firestore';
 import {
   CheckCircle2,
   Cloud,
@@ -36,27 +35,32 @@ import {
   FIREBASE_PROJECT_ID,
   FIRESTORE_CONSOLE_RULES_URL,
   FIRESTORE_DATABASE_ID,
+  FIRESTORE_QUOTA_UPGRADE_URL,
   auth,
   googleProvider,
+  isQuotaExceededError,
 } from './firebase';
 import {
   ASSY_PAGE_SIZE,
   DuplicateAssyMatch,
   FIRESTORE_RULES_SOURCE,
   addMasterItemToRecycleBinInCloud,
+  assyRecordToCatalogEntry,
   batchUpdateAssyRecordsInCloud,
   buildRecycleBinItemFromAssy,
   buildRecycleBinItemFromAutoCut,
   buildRecycleBinItemFromFeeder,
   buildRecycleBinItemFromHistory,
+  catalogEntryToStubAssyRecord,
   clearMasterChangeHistoryInCloud,
   createMasterChangeHistoryInCloud,
   createRefreshHistoryInCloud,
   deleteMasterChangeHistoryInCloud,
   emptyRecycleBinInCloud,
   fetchAllAssyRecordsFromCloud,
-  fetchAssyRecordsPage,
-  fetchAssyTotalCount,
+  fetchAssyCatalogFromCloud,
+  fetchAssyRecordByIdFromCloud,
+  fetchAssyRecordsByIdsFromCloud,
   findDuplicateAssyInCloud,
   getGoogleUserDisplayName,
   initializeCloudWorkspace,
@@ -68,6 +72,7 @@ import {
   normalizeAssyNo,
   permanentlyDeleteInPlaceAssyInCloud,
   permanentlyDeleteRecycleBinItemFromCloud,
+  rebuildAssyCatalogFromCloud,
   replaceAllAssyRecordsInCloud,
   restoreAssyFromRecycleBinInCloud,
   restoreHistoryFromRecycleBinInCloud,
@@ -76,7 +81,7 @@ import {
   subscribeMasterConfig,
   subscribeRecycleBin,
   subscribeRefreshHistory,
-  subscribeUserProfile,
+  syncAssyCatalogShardsInCloud,
   toCloudActor,
   toSharedDocId,
   updateSharedPendingMasterSyncInCloud,
@@ -85,6 +90,7 @@ import {
 } from './services/firestoreService';
 import {
   AllowanceMode,
+  AssyCatalogEntry,
   AssyInputPayload,
   AssyRecord,
   AutoCutItem,
@@ -100,9 +106,12 @@ import {
 import { computeAssyManualEditDiff, createMasterChangeEntry } from './utils/masterDiffEngine';
 import { PdfLayoutMode } from './utils/pdfExporter';
 import {
+  deleteCloudDetailCacheIds,
   hydrateLocalWorkspaceFromIdb,
   loadAssyRecords,
   loadAutoCutList,
+  loadCloudCatalogCache,
+  loadCloudDetailCacheMap,
   loadFeederList,
   loadLastPicName,
   loadMasterChangeHistory,
@@ -110,15 +119,17 @@ import {
   loadRecycleBin,
   loadRefreshHistory,
   loadStdDatabase,
+  putCloudDetailCacheRecords,
   saveAssyPayloads,
   saveAutoCutList,
-  saveFeederList,
+  saveCloudCatalogCache,
   saveLastPicName,
   saveMasterChangeHistory,
   savePendingMasterSync,
   saveRecycleBin,
   saveRefreshHistory,
   saveStdDatabase,
+  saveFeederList,
 } from './utils/storage';
 
 interface GlobalToast {
@@ -140,15 +151,18 @@ export default function App() {
     loadAssyRecords(loadStdDatabase(), loadAutoCutList(), loadFeederList())
   );
 
-  // Server-side paginated state (33 items/page fetched on demand from Firestore)
-  const [cloudPageRecords, setCloudPageRecords] = useState<AssyRecord[]>([]);
+  // Low-read Sharded Cloud Catalog + IndexedDB detail cache
+  const [cloudCatalogEntries, setCloudCatalogEntries] = useState<AssyCatalogEntry[]>([]);
+  const [cloudCatalogShardCount, setCloudCatalogShardCount] = useState<number>(0);
   const [pageIndex, setPageIndex] = useState<number>(0);
-  const [pageCursors, setPageCursors] = useState<(QueryDocumentSnapshot<DocumentData> | null)[]>([
-    null,
-  ]);
-  const [hasNextCloudPage, setHasNextCloudPage] = useState<boolean>(false);
-  const [totalCloudAssyCount, setTotalCloudAssyCount] = useState<number>(0);
   const [isLoadingAssyPage, setIsLoadingAssyPage] = useState<boolean>(false);
+  const loadedCatalogRevisionRef = useRef<string>('');
+  const catalogSyncInFlightRef = useRef<boolean>(false);
+
+  const catalogStubRecords = useMemo(
+    () => cloudCatalogEntries.map(catalogEntryToStubAssyRecord),
+    [cloudCatalogEntries]
+  );
 
   const [hasPendingMasterChanges, setHasPendingMasterChanges] = useState<boolean>(() =>
     loadPendingMasterSync()
@@ -167,6 +181,7 @@ export default function App() {
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [cloudReady, setCloudReady] = useState(false);
+  const [cloudQuotaPaused, setCloudQuotaPaused] = useState(false);
   const [cloudNotice, setCloudNotice] = useState<string | null>(null);
   const [recycleBinNeedsRulesPublish, setRecycleBinNeedsRulesPublish] = useState(false);
   const [copiedRulesBanner, setCopiedRulesBanner] = useState(false);
@@ -244,10 +259,11 @@ export default function App() {
     autoCutList,
     feederList,
     localRecords,
+    cloudCatalogEntries,
+    cloudCatalogShardCount,
     refreshHistory,
     recycleBin,
     hasPendingMasterChanges,
-    pageCursors,
     pageIndex,
   });
   localSnapshotRef.current = {
@@ -255,10 +271,11 @@ export default function App() {
     autoCutList,
     feederList,
     localRecords,
+    cloudCatalogEntries,
+    cloudCatalogShardCount,
     refreshHistory,
     recycleBin,
     hasPendingMasterChanges,
-    pageCursors,
     pageIndex,
   };
 
@@ -284,63 +301,75 @@ export default function App() {
       );
       return;
     }
-    if (msg.includes('Quota exceeded')) {
+    if (isQuotaExceededError(err)) {
+      setCloudQuotaPaused(true);
+      setCloudReady(false);
       setCloudNotice(
-        'Kuota harian gratis Firestore tercapai (reset besok). Anda tetap dapat bekerja dengan cache lokal.'
+        'Kuota baca harian gratis Firestore (50.000 reads/hari) telah tercapai dan akan di-reset besok. Sinkronisasi cloud dijeda sementara agar Anda tetap dapat bekerja dengan cache lokal IndexedDB.'
       );
       return;
     }
     setFatalCloudError(err instanceof Error ? err : new Error(msg));
   }, []);
 
-  // Load a single 33-item page on demand from Firestore
-  const loadCloudAssyPage = useCallback(
-    async (
-      targetIndex: number,
-      cursorOverride?: QueryDocumentSnapshot<DocumentData> | null
-    ) => {
+  const syncCatalogFromRevision = useCallback(
+    async (cfg: {
+      catalogReady?: boolean;
+      catalogRevision?: string;
+      catalogShardCount?: number;
+      stdDb: StdDatabase;
+      autoCutList: AutoCutItem[];
+      feederList: FeederItem[];
+    }) => {
+      if (catalogSyncInFlightRef.current) return;
+      const rev = cfg.catalogRevision || '';
+
+      if (cfg.catalogReady && rev && loadedCatalogRevisionRef.current === rev) {
+        return;
+      }
+
+      catalogSyncInFlightRef.current = true;
       setIsLoadingAssyPage(true);
       try {
-        const snap = localSnapshotRef.current;
-        const effectiveIndex = Math.max(0, targetIndex);
-        const cursor =
-          cursorOverride !== undefined
-            ? cursorOverride
-            : effectiveIndex === 0
-            ? null
-            : snap.pageCursors[effectiveIndex] ?? null;
-
-        const [pageRes, totalCount] = await Promise.all([
-          fetchAssyRecordsPage({
-            cursor,
-            pageSize: ASSY_PAGE_SIZE,
-            stdDb: snap.stdDb,
-            autoCutList: snap.autoCutList,
-            feederList: snap.feederList,
-          }),
-          fetchAssyTotalCount(),
-        ]);
-
-        setCloudPageRecords(pageRes.records);
-        setHasNextCloudPage(pageRes.hasMore);
-        setTotalCloudAssyCount(Math.max(totalCount, pageRes.records.length));
-        setPageIndex(effectiveIndex);
-
-        setPageCursors((prev) => {
-          const next = effectiveIndex === 0 ? [null] : prev.slice(0, effectiveIndex + 1);
-          next[effectiveIndex] = cursor;
-          if (pageRes.lastDoc) {
-            next[effectiveIndex + 1] = pageRes.lastDoc;
+        if (cfg.catalogReady && rev) {
+          const cached = await loadCloudCatalogCache();
+          if (cached && cached.revision === rev) {
+            setCloudCatalogEntries(cached.entries);
+            setCloudCatalogShardCount(cfg.catalogShardCount ?? 1);
+            loadedCatalogRevisionRef.current = rev;
+            return;
           }
-          return next;
-        });
+
+          const cloudEntries = await fetchAssyCatalogFromCloud();
+          setCloudCatalogEntries(cloudEntries);
+          setCloudCatalogShardCount(cfg.catalogShardCount ?? Math.max(1, Math.ceil(cloudEntries.length / 900)));
+          loadedCatalogRevisionRef.current = rev;
+          await saveCloudCatalogCache(rev, cloudEntries);
+          return;
+        }
+
+        // One-time bootstrap for legacy DB without assyCatalog shards yet
+        if (!authUser) return;
+        const actor = toCloudActor(authUser);
+        const built = await rebuildAssyCatalogFromCloud(
+          actor,
+          cfg.stdDb,
+          cfg.autoCutList,
+          cfg.feederList
+        );
+        setCloudCatalogEntries(built.entries);
+        setCloudCatalogShardCount(built.shardCount);
+        loadedCatalogRevisionRef.current = built.revision;
+        await saveCloudCatalogCache(built.revision, built.entries);
+        await putCloudDetailCacheRecords(built.fullRecords);
       } catch (err) {
         handleCloudMutationError(err);
       } finally {
+        catalogSyncInFlightRef.current = false;
         setIsLoadingAssyPage(false);
       }
     },
-    [handleCloudMutationError]
+    [authUser, handleCloudMutationError]
   );
 
   // Hydrate offline workspace from IndexedDB (and purge any legacy localStorage keys)
@@ -382,13 +411,13 @@ export default function App() {
       } else {
         setCloudReady(false);
         setPageIndex(0);
-        setPageCursors([null]);
+        loadedCatalogRevisionRef.current = '';
       }
     });
     return () => unsubAuth();
   }, []);
 
-  // Firestore shared cross-account subscriptions + initial page 1 fetch (33 records)
+  // Firestore shared cross-account subscriptions + low-read catalog sync
   useEffect(() => {
     if (!idbReady || !authReady || !authUser || !authUser.emailVerified) {
       return;
@@ -397,8 +426,27 @@ export default function App() {
     let cancelled = false;
     const unsubs: (() => void)[] = [];
 
+    if (cloudQuotaPaused) {
+      void loadCloudCatalogCache().then((cachedCat) => {
+        if (!cancelled && cachedCat && cachedCat.entries.length > 0) {
+          setCloudCatalogEntries(cachedCat.entries);
+          loadedCatalogRevisionRef.current = cachedCat.revision;
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
     const setupCloud = async () => {
       try {
+        // Pre-warm catalog immediately from IndexedDB (0 reads!) while Firestore connects
+        const cachedCat = await loadCloudCatalogCache();
+        if (!cancelled && cachedCat && cachedCat.entries.length > 0) {
+          setCloudCatalogEntries(cachedCat.entries);
+          loadedCatalogRevisionRef.current = cachedCat.revision;
+        }
+
         const snap = localSnapshotRef.current;
         const { recycleBinCloudAvailable } = await initializeCloudWorkspace(authUser, {
           stdDb: snap.stdDb,
@@ -414,19 +462,6 @@ export default function App() {
         if (cancelled) return;
 
         setRecycleBinNeedsRulesPublish(!recycleBinCloudAvailable);
-
-        unsubs.push(
-          subscribeUserProfile(
-            authUser.uid,
-            (profile) => {
-              if (!profile) return;
-              if (profile.lastPicName) {
-                saveLastPicName(profile.lastPicName);
-              }
-            },
-            handleCloudMutationError
-          )
-        );
 
         unsubs.push(
           subscribeMasterConfig(
@@ -446,6 +481,7 @@ export default function App() {
                 setHasPendingMasterChanges(cfg.pendingMasterSync);
                 savePendingMasterSync(cfg.pendingMasterSync);
               }
+              void syncCatalogFromRevision(cfg);
             },
             handleCloudMutationError
           )
@@ -483,10 +519,6 @@ export default function App() {
           );
         }
 
-        // Load only page 1 (33 Assy) from shared Firestore database
-        await loadCloudAssyPage(0, null);
-        if (cancelled) return;
-
         setCloudReady(true);
         setCloudNotice(null);
       } catch (err) {
@@ -502,21 +534,22 @@ export default function App() {
       cancelled = true;
       unsubs.forEach((fn) => fn());
     };
-  }, [idbReady, authReady, authUser, cloudRetryNonce, handleCloudMutationError, loadCloudAssyPage]);
+  }, [idbReady, authReady, authUser, cloudQuotaPaused, cloudRetryNonce, handleCloudMutationError, syncCatalogFromRevision]);
 
   // Automatically retry cloud sync when browser regains connectivity
   useEffect(() => {
-    if (!authUser || !authUser.emailVerified || cloudReady) return;
+    if (!authUser || !authUser.emailVerified || cloudReady || cloudQuotaPaused) return;
     const handleOnline = () => {
       setCloudNotice(null);
       setCloudRetryNonce((n) => n + 1);
     };
     window.addEventListener('online', handleOnline);
     return () => window.removeEventListener('online', handleOnline);
-  }, [authUser, cloudReady]);
+  }, [authUser, cloudQuotaPaused, cloudReady]);
 
   const handleGoogleSignIn = async () => {
     setAuthBusy(true);
+    setCloudQuotaPaused(false);
     setCloudNotice(null);
     try {
       await signInWithPopup(auth, googleProvider);
@@ -535,6 +568,7 @@ export default function App() {
     try {
       await signOut(auth);
       setCloudReady(false);
+      setCloudQuotaPaused(false);
       setCloudNotice(null);
     } finally {
       setAuthBusy(false);
@@ -672,16 +706,149 @@ export default function App() {
     }
   };
 
-  // On-demand full database fetch (only invoked for bulk operations: Batch ZIP, Backup, Refresh UMH)
+  const applyCatalogMutation = useCallback(
+    async (
+      updater: AssyCatalogEntry[] | ((prev: AssyCatalogEntry[]) => AssyCatalogEntry[])
+    ): Promise<AssyCatalogEntry[]> => {
+      const prev = localSnapshotRef.current.cloudCatalogEntries;
+      const rawNext = typeof updater === 'function' ? updater(prev) : updater;
+      const next = [...rawNext].sort((a, b) =>
+        (b.updatedAt || '').localeCompare(a.updatedAt || '')
+      );
+      localSnapshotRef.current.cloudCatalogEntries = next;
+      setCloudCatalogEntries(next);
+
+      const maxPage = Math.max(0, Math.ceil(next.length / ASSY_PAGE_SIZE) - 1);
+      if (localSnapshotRef.current.pageIndex > maxPage) {
+        setPageIndex(maxPage);
+      }
+
+      if (isCloudActive && cloudActor) {
+        try {
+          const { revision, shardCount } = await syncAssyCatalogShardsInCloud(
+            cloudActor,
+            next,
+            localSnapshotRef.current.cloudCatalogShardCount
+          );
+          loadedCatalogRevisionRef.current = revision;
+          localSnapshotRef.current.cloudCatalogShardCount = shardCount;
+          setCloudCatalogShardCount(shardCount);
+          await saveCloudCatalogCache(revision, next);
+        } catch (err) {
+          handleCloudMutationError(err);
+        }
+      }
+      return next;
+    },
+    [cloudActor, handleCloudMutationError, isCloudActive]
+  );
+
+  // Lazy per-ID hydration using IndexedDB detail cache first (0 reads if cached & fresh)
+  const ensureFullAssyRecords = useCallback(
+    async (records: AssyRecord[]): Promise<AssyRecord[]> => {
+      if (!isCloudActive || records.length === 0) {
+        return records;
+      }
+      const needHydration = records.filter(
+        (r) =>
+          r._isCatalogStub ||
+          (r.partList.length === 0 && r.ppcsList.length === 0 && r.assemblyCotList.length === 0)
+      );
+      if (needHydration.length === 0) {
+        return records;
+      }
+
+      const snap = localSnapshotRef.current;
+      const cacheMap = await loadCloudDetailCacheMap();
+      const resolvedMap = new Map<string, AssyRecord>();
+      const missingIds: string[] = [];
+
+      needHydration.forEach((stub) => {
+        const docId = toSharedDocId(stub.id, 'assy');
+        const cached = cacheMap[docId] || cacheMap[stub.id];
+        if (cached && !cached._isCatalogStub && cached.updatedAt === stub.updatedAt) {
+          resolvedMap.set(stub.id, cached);
+          resolvedMap.set(docId, cached);
+        } else {
+          missingIds.push(docId);
+        }
+      });
+
+      if (missingIds.length > 0) {
+        const uniqueMissing = Array.from(new Set(missingIds));
+        let fetched: AssyRecord[] = [];
+        // Only do a collection scan when almost the entire large DB is missing from local IDB
+        if (
+          uniqueMissing.length > 200 &&
+          snap.cloudCatalogEntries.length > 0 &&
+          uniqueMissing.length >= snap.cloudCatalogEntries.length * 0.7
+        ) {
+          fetched = await fetchAllAssyRecordsFromCloud(
+            snap.stdDb,
+            snap.autoCutList,
+            snap.feederList
+          );
+        } else if (uniqueMissing.length === 1) {
+          const single = await fetchAssyRecordByIdFromCloud(
+            uniqueMissing[0],
+            snap.stdDb,
+            snap.autoCutList,
+            snap.feederList
+          );
+          if (single) fetched = [single];
+        } else {
+          fetched = await fetchAssyRecordsByIdsFromCloud(
+            uniqueMissing,
+            snap.stdDb,
+            snap.autoCutList,
+            snap.feederList
+          );
+        }
+
+        if (fetched.length > 0) {
+          await putCloudDetailCacheRecords(fetched);
+          fetched.forEach((rec) => {
+            resolvedMap.set(rec.id, rec);
+            resolvedMap.set(toSharedDocId(rec.id, 'assy'), rec);
+          });
+        }
+      }
+
+      return records.map(
+        (rec) =>
+          resolvedMap.get(rec.id) ||
+          resolvedMap.get(toSharedDocId(rec.id, 'assy')) ||
+          rec
+      );
+    },
+    [isCloudActive]
+  );
+
+  const ensureFullAssyRecord = useCallback(
+    async (record: AssyRecord): Promise<AssyRecord> => {
+      const [full] = await ensureFullAssyRecords([record]);
+      return full ?? record;
+    },
+    [ensureFullAssyRecords]
+  );
+
+  // On-demand full database fetch (uses IndexedDB detail cache first, only downloads uncached docs)
   const handleFetchAllAssyRecords = useCallback(async (): Promise<AssyRecord[]> => {
     if (isCloudActive) {
+      if (catalogStubRecords.length > 0) {
+        return ensureFullAssyRecords(catalogStubRecords);
+      }
       const snap = localSnapshotRef.current;
-      return fetchAllAssyRecordsFromCloud(snap.stdDb, snap.autoCutList, snap.feederList);
+      const all = await fetchAllAssyRecordsFromCloud(snap.stdDb, snap.autoCutList, snap.feederList);
+      if (all.length > 0) {
+        await putCloudDetailCacheRecords(all);
+      }
+      return all;
     }
     return localSnapshotRef.current.localRecords;
-  }, [isCloudActive]);
+  }, [catalogStubRecords, ensureFullAssyRecords, isCloudActive]);
 
-  // Duplicate Assy Number check across the entire shared database
+  // Duplicate Assy Number check across the entire shared database (0 Firestore reads via catalog!)
   const handleCheckDuplicateAssy = useCallback(
     async (assyNo: string, excludeId?: string): Promise<DuplicateAssyMatch | null> => {
       const trimmed = assyNo.trim();
@@ -689,6 +856,24 @@ export default function App() {
       if (!norm) return null;
 
       if (isCloudActive) {
+        const entries = localSnapshotRef.current.cloudCatalogEntries;
+        if (entries.length > 0 || loadedCatalogRevisionRef.current) {
+          const exclShared = excludeId ? toSharedDocId(excludeId, 'assy') : undefined;
+          const hit = entries.find(
+            (e) =>
+              e.id !== excludeId &&
+              e.id !== exclShared &&
+              normalizeAssyNo(e.assyNo) === norm
+          );
+          if (!hit) return null;
+          return {
+            id: hit.id,
+            assyNo: hit.assyNo,
+            customer: hit.customer || '-',
+            createdByName: hit.createdByName,
+            updatedAt: hit.updatedAt,
+          };
+        }
         return findDuplicateAssyInCloud(trimmed, excludeId);
       }
 
@@ -710,48 +895,32 @@ export default function App() {
     [isCloudActive]
   );
 
-  // Pagination handlers
-  const visiblePageRecords = isCloudActive
-    ? cloudPageRecords
-    : localRecords.slice(pageIndex * ASSY_PAGE_SIZE, (pageIndex + 1) * ASSY_PAGE_SIZE);
-  const totalAssyCount = isCloudActive
-    ? Math.max(totalCloudAssyCount, cloudPageRecords.length)
-    : localRecords.length;
-  const hasNextPage = isCloudActive
-    ? hasNextCloudPage
-    : (pageIndex + 1) * ASSY_PAGE_SIZE < localRecords.length;
+  // Zero-read pagination backed by in-memory catalog (cloud or quota-paused cache) or localRecords (offline)
+  const allActiveRecords =
+    isCloudActive || (cloudQuotaPaused && catalogStubRecords.length > localRecords.length)
+      ? catalogStubRecords
+      : localRecords;
+  const visiblePageRecords = allActiveRecords.slice(
+    pageIndex * ASSY_PAGE_SIZE,
+    (pageIndex + 1) * ASSY_PAGE_SIZE
+  );
+  const totalAssyCount = allActiveRecords.length;
+  const hasNextPage = (pageIndex + 1) * ASSY_PAGE_SIZE < totalAssyCount;
   const hasPrevPage = pageIndex > 0;
 
   const handleNextPage = () => {
     if (!hasNextPage) return;
-    const nextIdx = pageIndex + 1;
-    if (isCloudActive) {
-      const nextCursor = pageCursors[nextIdx] ?? null;
-      if (!nextCursor) return;
-      void loadCloudAssyPage(nextIdx, nextCursor);
-    } else {
-      setPageIndex(nextIdx);
-    }
+    setPageIndex((p) => p + 1);
   };
 
   const handlePrevPage = () => {
     if (!hasPrevPage) return;
-    const prevIdx = Math.max(0, pageIndex - 1);
-    if (isCloudActive) {
-      const prevCursor = prevIdx === 0 ? null : pageCursors[prevIdx] ?? null;
-      void loadCloudAssyPage(prevIdx, prevCursor);
-    } else {
-      setPageIndex(prevIdx);
-    }
+    setPageIndex((p) => Math.max(0, p - 1));
   };
 
   const handleFirstPage = () => {
     if (pageIndex === 0) return;
-    if (isCloudActive) {
-      void loadCloudAssyPage(0, null);
-    } else {
-      setPageIndex(0);
-    }
+    setPageIndex(0);
   };
 
   const handleOpenRefreshModal = async (options?: {
@@ -783,7 +952,6 @@ export default function App() {
         saveAssyPayloads(next);
         return next;
       });
-      setCloudPageRecords((prev) => prev.map((rec) => updatedMap.get(rec.id) ?? rec));
     }
 
     setRefreshHistory((prev) => {
@@ -804,8 +972,16 @@ export default function App() {
 
     if (isCloudActive && authUser && cloudActor) {
       if (updatedList.length > 0) {
+        void putCloudDetailCacheRecords(updatedList);
+        const updatedEntryMap = new Map(
+          updatedList.map((r) => [toSharedDocId(r.id, 'assy'), assyRecordToCatalogEntry(r)])
+        );
         void batchUpdateAssyRecordsInCloud(cloudActor, updatedList)
-          .then(() => loadCloudAssyPage(pageIndex))
+          .then(() =>
+            applyCatalogMutation((prev) =>
+              prev.map((e) => updatedEntryMap.get(e.id) ?? e)
+            )
+          )
           .catch(handleCloudMutationError);
       }
       void createRefreshHistoryInCloud(authUser.uid, stampedEntry).catch(
@@ -1020,10 +1196,25 @@ export default function App() {
       return nextRecords;
     });
 
+    let committedRecord = stampedRecord;
     if (isCloudActive && cloudActor) {
       try {
-        await upsertAssyRecordInCloud(cloudActor, stampedRecord);
-        await loadCloudAssyPage(originalRecord ? pageIndex : 0, originalRecord ? undefined : null);
+        committedRecord = await upsertAssyRecordInCloud(cloudActor, stampedRecord);
+        await putCloudDetailCacheRecords([committedRecord]);
+        const newEntry = assyRecordToCatalogEntry(committedRecord);
+        await applyCatalogMutation((prev) => {
+          const exists = prev.some(
+            (e) => e.id === committedRecord.id || e.id === finalRecord.id
+          );
+          return exists
+            ? prev.map((e) =>
+                e.id === committedRecord.id || e.id === finalRecord.id ? newEntry : e
+              )
+            : [newEntry, ...prev];
+        });
+        if (!originalRecord) {
+          setPageIndex(0);
+        }
       } catch (err) {
         handleCloudMutationError(err);
         return;
@@ -1055,9 +1246,9 @@ export default function App() {
 
     if (isFromDraftPreview) {
       setDraftPreviewState(null);
-      setDetailRecord(stampedRecord);
+      setDetailRecord(null);
     } else {
-      setDetailRecord(stampedRecord);
+      setDetailRecord(null);
     }
 
     if (originalRecord) {
@@ -1075,12 +1266,37 @@ export default function App() {
     }
   };
 
-  const handleDeleteRecord = (id: string) => {
-    const target = visiblePageRecords.find((r) => r.id === id) || localRecords.find((r) => r.id === id);
-    if (!target) return;
+  const handleDeleteRecord = async (id: string) => {
+    const rawTarget =
+      visiblePageRecords.find((r) => r.id === id) ||
+      catalogStubRecords.find((r) => r.id === id) ||
+      localRecords.find((r) => r.id === id);
+    if (!rawTarget) return;
+
+    const sharedId = isCloudActive ? toSharedDocId(rawTarget.id, 'assy') : rawTarget.id;
+
+    // Optimistic UI removal
+    setLocalRecords((prev) => {
+      const next = prev.filter((r) => r.id !== id && r.id !== sharedId);
+      saveAssyPayloads(next);
+      return next;
+    });
+    if (detailRecord?.id === id || detailRecord?.id === sharedId) {
+      setDetailRecord(null);
+    }
+
+    const msg = `Assy "${rawTarget.params.assyNo}" dipindahkan ke Recycle Bin${
+      isCloudActive ? ' Firebase' : ''
+    } dan dapat dipulihkan kapan saja.`;
+    setRefreshNotice(msg);
+    showToast(msg, 'info');
+
+    // Hydrate full payload before archiving to Recycle Bin if target came from catalog stub
+    const target = rawTarget._isCatalogStub
+      ? await ensureFullAssyRecord(rawTarget).catch(() => rawTarget)
+      : rawTarget;
 
     const binItem = buildRecycleBinItemFromAssy(target);
-    const sharedId = isCloudActive ? toSharedDocId(target.id, 'assy') : target.id;
     const scopedBinItem: RecycleBinItem = {
       ...binItem,
       id: useDedicatedCloudBin
@@ -1091,38 +1307,27 @@ export default function App() {
       originalId: sharedId,
     };
 
-    setLocalRecords((prev) => {
-      const next = prev.filter((r) => r.id !== id);
-      saveAssyPayloads(next);
-      return next;
-    });
-    setCloudPageRecords((prev) => prev.filter((r) => r.id !== id));
-    setTotalCloudAssyCount((c) => Math.max(0, c - 1));
     setRecycleBin((prev) => {
       const next = [scopedBinItem, ...prev.filter((b) => b.id !== scopedBinItem.id)];
       saveRecycleBin(next);
       return next;
     });
-    if (detailRecord?.id === id) {
-      setDetailRecord(null);
-    }
 
     if (isCloudActive && cloudActor) {
+      void deleteCloudDetailCacheIds([sharedId, id]);
       void moveAssyRecordToRecycleBinInCloud(
         cloudActor,
         target,
         scopedBinItem,
         useDedicatedCloudBin
       )
-        .then(() => loadCloudAssyPage(pageIndex))
+        .then(() =>
+          applyCatalogMutation((prev) =>
+            prev.filter((e) => e.id !== id && e.id !== sharedId)
+          )
+        )
         .catch(handleCloudMutationError);
     }
-
-    const msg = `Assy "${target.params.assyNo}" dipindahkan ke Recycle Bin${
-      isCloudActive ? ' Firebase' : ''
-    } dan dapat dipulihkan kapan saja.`;
-    setRefreshNotice(msg);
-    showToast(msg, 'info');
   };
 
   const handleRestoreRecycleItem = (item: RecycleBinItem) => {
@@ -1177,13 +1382,21 @@ export default function App() {
       });
 
       if (isCloudActive && cloudActor) {
-        const restorePromise = item.id.startsWith('inplace_')
-          ? restoreInPlaceAssyInCloud(cloudActor, restoredRecord)
+        const restorePromise: Promise<AssyRecord> = item.id.startsWith('inplace_')
+          ? restoreInPlaceAssyInCloud(cloudActor, restoredRecord).then(() => restoredRecord)
           : useDedicatedCloudBin
           ? restoreAssyFromRecycleBinInCloud(cloudActor, item, restoredRecord)
           : upsertAssyRecordInCloud(cloudActor, restoredRecord);
         void restorePromise
-          .then(() => loadCloudAssyPage(0, null))
+          .then(async (saved) => {
+            await putCloudDetailCacheRecords([saved]);
+            const entry = assyRecordToCatalogEntry(saved);
+            await applyCatalogMutation((prev) => [
+              entry,
+              ...prev.filter((e) => e.id !== entry.id),
+            ]);
+            setPageIndex(0);
+          })
           .catch(handleCloudMutationError);
       }
       showToast(`Assy "${restoredRecord.params.assyNo}" berhasil dipulihkan dari Recycle Bin.`);
@@ -1313,7 +1526,6 @@ export default function App() {
   };
 
   const handleImportJson = async (payloads: AssyInputPayload[]) => {
-    const prevRecords = await handleFetchAllAssyRecords();
     const recalculated: AssyRecord[] = payloads.map((p) => ({
       ...p,
       id: isCloudActive ? toSharedDocId(p.id, 'assy') : p.id,
@@ -1322,28 +1534,58 @@ export default function App() {
       calculation: calculateUmh(p, stdDb, autoCutList, feederList),
     }));
     const newIdSet = new Set(recalculated.map((r) => r.id));
-    const removedLocally = prevRecords.filter((r) => !newIdSet.has(r.id));
-    if (!isCloudActive && removedLocally.length > 0) {
-      const archived = removedLocally.map((r) => buildRecycleBinItemFromAssy(r));
-      setRecycleBin((prev) => {
-        const next = [...archived, ...prev];
-        saveRecycleBin(next);
-        return next;
-      });
+
+    if (!isCloudActive) {
+      const removedLocally = localRecords.filter((r) => !newIdSet.has(r.id));
+      if (removedLocally.length > 0) {
+        const archived = removedLocally.map((r) => buildRecycleBinItemFromAssy(r));
+        setRecycleBin((prev) => {
+          const next = [...archived, ...prev];
+          saveRecycleBin(next);
+          return next;
+        });
+      }
+      setLocalRecords(recalculated);
+      saveAssyPayloads(recalculated);
+      setPageIndex(0);
+      showToast(`Restore JSON selesai: ${recalculated.length} Assy dimuat.`);
+      return;
     }
+
     setLocalRecords(recalculated);
     saveAssyPayloads(recalculated);
-    if (isCloudActive && cloudActor) {
-      void replaceAllAssyRecordsInCloud(
-        cloudActor,
-        prevRecords,
-        recalculated,
-        useDedicatedCloudBin
-      )
-        .then(() => loadCloudAssyPage(0, null))
-        .catch(handleCloudMutationError);
-    } else {
-      setPageIndex(0);
+
+    if (cloudActor) {
+      const knownIds = new Set(
+        localSnapshotRef.current.cloudCatalogEntries.map((e) => toSharedDocId(e.id, 'assy'))
+      );
+      const removedStubs = catalogStubRecords.filter(
+        (r) => !newIdSet.has(toSharedDocId(r.id, 'assy'))
+      );
+      // Only fetch details of records about to be archived so unchanged/added records incur 0 reads
+      const hydratedRemoved =
+        removedStubs.length > 0 && removedStubs.length <= 150
+          ? await ensureFullAssyRecords(removedStubs).catch(() => removedStubs)
+          : removedStubs;
+      const existingMap = new Map<string, AssyRecord>(
+        catalogStubRecords.map((r) => [toSharedDocId(r.id, 'assy'), r])
+      );
+      hydratedRemoved.forEach((r) => existingMap.set(toSharedDocId(r.id, 'assy'), r));
+
+      try {
+        const saved = await replaceAllAssyRecordsInCloud(
+          cloudActor,
+          Array.from(existingMap.values()),
+          recalculated,
+          useDedicatedCloudBin,
+          knownIds
+        );
+        await putCloudDetailCacheRecords(saved);
+        await applyCatalogMutation(saved.map(assyRecordToCatalogEntry));
+        setPageIndex(0);
+      } catch (err) {
+        handleCloudMutationError(err);
+      }
     }
     showToast(`Restore JSON selesai: ${recalculated.length} Assy dimuat.`);
   };
@@ -1524,11 +1766,23 @@ export default function App() {
         <div className="max-w-[1600px] w-full mx-auto px-4 sm:px-6 pt-3 print:hidden">
           <div className="px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
             <span>{cloudNotice}</span>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {cloudQuotaPaused && (
+                <a
+                  href={FIRESTORE_QUOTA_UPGRADE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-950 text-xs font-semibold hover:bg-amber-100 whitespace-nowrap"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Cek Kuota / Upgrade Firestore</span>
+                </a>
+              )}
               {authUser && !cloudReady && (
                 <button
                   type="button"
                   onClick={() => {
+                    setCloudQuotaPaused(false);
                     setCloudNotice(null);
                     setCloudRetryNonce((n) => n + 1);
                   }}
@@ -1695,7 +1949,7 @@ export default function App() {
         <main className="flex-1 min-w-0">
           {activeTab === 'home' && (
             <HomeView
-              records={visiblePageRecords}
+              records={allActiveRecords}
               totalAssyCount={totalAssyCount}
               onStartWizard={() => {
                 setEditingPayload(null);
@@ -1703,13 +1957,14 @@ export default function App() {
                 setWizardOpen(true);
               }}
               onNavigate={(tab) => setActiveTab(tab)}
-              onOpenDetail={(rec) => setDetailRecord(rec)}
+              onOpenDetail={(rec) => void ensureFullAssyRecord(rec).then((full) => setDetailRecord(full))}
             />
           )}
 
           {activeTab === 'database' && (
             <DatabaseAssyView
               records={visiblePageRecords}
+              allSearchableRecords={allActiveRecords}
               pageNumber={pageIndex + 1}
               pageSize={ASSY_PAGE_SIZE}
               totalCount={totalAssyCount}
@@ -1720,6 +1975,8 @@ export default function App() {
               onPrevPage={handlePrevPage}
               onFirstPage={handleFirstPage}
               onFetchAllRecords={handleFetchAllAssyRecords}
+              onEnsureFullRecord={ensureFullAssyRecord}
+              onEnsureFullRecords={ensureFullAssyRecords}
               difficultyMatrix={stdDb.difficultyMatrix}
               hasPendingMasterChanges={hasPendingMasterChanges}
               refreshHistoryCount={refreshHistory.length}
@@ -1734,7 +1991,7 @@ export default function App() {
                 setMasterHistoryModal({ open: true, category: 'assy_manual_edit' })
               }
               onOpenRecycleBin={() => setActiveTab('recycle_bin')}
-              onOpenDetail={(rec) => setDetailRecord(rec)}
+              onOpenDetail={(rec) => void ensureFullAssyRecord(rec).then((full) => setDetailRecord(full))}
               onOpenDailySummaryPdf={(recs) =>
                 setPdfPreview({
                   records: recs,
@@ -1743,13 +2000,15 @@ export default function App() {
                 })
               }
               onOpenSinglePdfPreview={(rec) =>
-                setPdfPreview({
-                  records: [rec],
-                  lang: 'id',
-                  layout: 'summary',
-                })
+                void ensureFullAssyRecord(rec).then((full) =>
+                  setPdfPreview({
+                    records: [full],
+                    lang: 'id',
+                    layout: 'summary',
+                  })
+                )
               }
-              onDeleteRecord={handleDeleteRecord}
+              onDeleteRecord={(id) => void handleDeleteRecord(id)}
               onImportJson={(payloads) => void handleImportJson(payloads)}
               onStartWizard={() => {
                 setEditingPayload(null);

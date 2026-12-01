@@ -45,6 +45,7 @@ export function ActionMenu({
   fixedPosition = false,
 }: ActionMenuProps) {
   const [open, setOpen] = useState(false);
+  const [isUpward, setIsUpward] = useState(false);
   const [fixedStyle, setFixedStyle] = useState<CSSProperties | undefined>(undefined);
   const containerRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -52,23 +53,27 @@ export function ActionMenu({
   const updateFixedPosition = useCallback(() => {
     if (!fixedPosition || !buttonRef.current) return;
     const rect = buttonRef.current.getBoundingClientRect();
-    const estimatedHeight = Math.min(320, items.length * 56 + 24);
-    const spaceBelow = window.innerHeight - rect.bottom;
+    const viewportW = document.documentElement.clientWidth || window.innerWidth;
+    const viewportH = document.documentElement.clientHeight || window.innerHeight;
+    const estimatedHeight = Math.min(340, items.length * 60 + 24);
+    const spaceBelow = viewportH - rect.bottom;
     const openUpward = spaceBelow < estimatedHeight && rect.top > estimatedHeight;
+    setIsUpward(openUpward);
 
     const style: CSSProperties = {
       position: 'fixed',
       zIndex: 60,
+      maxWidth: 'calc(100vw - 16px)',
     };
     if (openUpward) {
-      style.bottom = window.innerHeight - rect.top + 6;
+      style.bottom = Math.max(8, viewportH - rect.top + 6);
     } else {
-      style.top = rect.bottom + 6;
+      style.top = Math.max(8, rect.bottom + 6);
     }
     if (align === 'right') {
-      style.right = Math.max(8, window.innerWidth - rect.right);
+      style.right = Math.max(8, viewportW - rect.right);
     } else {
-      style.left = Math.max(8, rect.left);
+      style.left = Math.max(8, Math.min(rect.left, viewportW - 248));
     }
     setFixedStyle(style);
   }, [fixedPosition, align, items.length]);
@@ -77,6 +82,8 @@ export function ActionMenu({
     if (!open) return;
     if (fixedPosition) {
       updateFixedPosition();
+    } else {
+      setIsUpward(false);
     }
     const handlePointerDown = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
@@ -110,7 +117,7 @@ export function ActionMenu({
   const KebabIcon = kebabVertical ? MoreVertical : MoreHorizontal;
 
   return (
-    <div ref={containerRef} className="relative inline-block">
+    <div ref={containerRef} className="relative inline-flex items-center">
       <button
         ref={buttonRef}
         type="button"
@@ -161,8 +168,12 @@ export function ActionMenu({
           className={`${
             fixedPosition
               ? ''
-              : `absolute mt-1.5 z-30 ${align === 'right' ? 'right-0' : 'left-0'}`
-          } ${menuWidthClass} rounded-xl bg-white border border-slate-200 shadow-lg py-1.5 text-left`}
+              : `absolute top-full mt-1.5 z-40 max-w-[calc(100vw-1rem)] ${
+                  align === 'right' ? 'right-0' : 'left-0'
+                }`
+          } ${
+            isUpward ? 'dropdown-menu-up' : 'dropdown-menu-down'
+          } ${menuWidthClass} box-border overflow-hidden rounded-xl bg-white border border-slate-200 shadow-lg py-1.5 text-left whitespace-normal`}
         >
           {items.map((item) => {
             const Icon = item.icon;
@@ -192,7 +203,9 @@ export function ActionMenu({
                   )}
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold truncate">{item.label}</span>
+                      <span className="text-xs font-semibold leading-snug break-words">
+                        {item.label}
+                      </span>
                       {typeof item.count === 'number' && item.count > 0 && (
                         <span className="font-mono-num text-[11px] font-semibold text-slate-500 shrink-0">
                           {item.count}
@@ -200,7 +213,7 @@ export function ActionMenu({
                       )}
                     </div>
                     {item.description && (
-                      <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                      <p className="text-[11px] text-slate-500 mt-0.5 leading-snug whitespace-normal break-words">
                         {item.description}
                       </p>
                     )}

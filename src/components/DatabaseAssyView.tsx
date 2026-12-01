@@ -4,7 +4,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
-  ExternalLink,
   FileSpreadsheet,
   FileText,
   FolderArchive,
@@ -27,8 +26,8 @@ import {
   getVariantResult,
 } from '../engine/umhCalculator';
 import { AssyInputPayload, AssyRecord } from '../types/umh';
-import { exportDatabaseAssyExcel, exportUmhExcel } from '../utils/excelExporter';
-import { exportSingleAssyPdf } from '../utils/pdfExporter';
+import { ExcelLayoutMode, exportUmhExcel } from '../utils/excelExporter';
+import { exportSingleAssyPdf, PdfLayoutMode } from '../utils/pdfExporter';
 
 import { ActionMenu } from './ActionMenu';
 import { BatchExportModal } from './BatchExportModal';
@@ -45,6 +44,9 @@ interface DatabaseAssyViewProps {
   onPrevPage: () => void;
   onFirstPage: () => void;
   onFetchAllRecords?: () => Promise<AssyRecord[]>;
+  allSearchableRecords?: AssyRecord[];
+  onEnsureFullRecord?: (record: AssyRecord) => Promise<AssyRecord>;
+  onEnsureFullRecords?: (records: AssyRecord[]) => Promise<AssyRecord[]>;
   difficultyMatrix?: number[][];
   hasPendingMasterChanges: boolean;
   refreshHistoryCount: number;
@@ -58,7 +60,7 @@ interface DatabaseAssyViewProps {
   onOpenManualEditHistory?: () => void;
   onOpenRecycleBin: () => void;
   onOpenDetail: (record: AssyRecord) => void;
-  onOpenDailySummaryPdf: (records: AssyRecord[]) => void;
+  onOpenDailySummaryPdf?: (records: AssyRecord[]) => void;
   onOpenSinglePdfPreview?: (record: AssyRecord) => void;
   onDeleteRecord: (id: string) => void;
   onImportJson: (payloads: AssyInputPayload[]) => void;
@@ -77,6 +79,9 @@ export function DatabaseAssyView({
   onPrevPage,
   onFirstPage,
   onFetchAllRecords,
+  allSearchableRecords,
+  onEnsureFullRecord,
+  onEnsureFullRecords,
   difficultyMatrix,
   hasPendingMasterChanges,
   refreshHistoryCount,
@@ -90,7 +95,6 @@ export function DatabaseAssyView({
   onOpenManualEditHistory,
   onOpenRecycleBin,
   onOpenDetail,
-  onOpenDailySummaryPdf,
   onOpenSinglePdfPreview,
   onDeleteRecord,
   onImportJson,
@@ -113,16 +117,17 @@ export function DatabaseAssyView({
   const filteredRecords = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return records;
-    return records.filter(
+    const pool = allSearchableRecords && allSearchableRecords.length > 0 ? allSearchableRecords : records;
+    return pool.filter(
       (r) =>
         r.params.assyNo.toLowerCase().includes(q) ||
         r.params.customer.toLowerCase().includes(q) ||
         (r.createdByName || '').toLowerCase().includes(q)
     );
-  }, [records, searchQuery]);
+  }, [records, allSearchableRecords, searchQuery]);
 
   const fetchAllOrCurrent = async (): Promise<AssyRecord[]> => {
-    if (onFetchAllRecords && effectiveTotalCount > records.length) {
+    if (onFetchAllRecords && (effectiveTotalCount > records.length || records.some((r) => r._isCatalogStub))) {
       setIsBulkLoading(true);
       try {
         return await onFetchAllRecords();
@@ -131,6 +136,16 @@ export function DatabaseAssyView({
       }
     }
     return records;
+  };
+
+  const ensureFullMany = async (list: AssyRecord[]): Promise<AssyRecord[]> => {
+    if (!onEnsureFullRecords || !list.some((r) => r._isCatalogStub)) return list;
+    setIsBulkLoading(true);
+    try {
+      return await onEnsureFullRecords(list);
+    } finally {
+      setIsBulkLoading(false);
+    }
   };
 
   const handleBackupJson = async () => {
@@ -166,18 +181,19 @@ export function DatabaseAssyView({
   };
 
   const activeSelectedIds = useMemo(() => {
-    const validIdSet = new Set(records.map((r) => r.id));
+    const pool = allSearchableRecords && allSearchableRecords.length > 0 ? allSearchableRecords : records;
+    const validIdSet = new Set(pool.map((r) => r.id));
     const next = new Set<string>();
     selectedIds.forEach((id) => {
       if (validIdSet.has(id)) next.add(id);
     });
     return next;
-  }, [records, selectedIds]);
+  }, [records, allSearchableRecords, selectedIds]);
 
-  const selectedRecords = useMemo(
-    () => records.filter((r) => activeSelectedIds.has(r.id)),
-    [records, activeSelectedIds]
-  );
+  const selectedRecords = useMemo(() => {
+    const pool = allSearchableRecords && allSearchableRecords.length > 0 ? allSearchableRecords : records;
+    return pool.filter((r) => activeSelectedIds.has(r.id));
+  }, [records, allSearchableRecords, activeSelectedIds]);
 
   const allFilteredSelected =
     filteredRecords.length > 0 &&
@@ -205,8 +221,8 @@ export function DatabaseAssyView({
   };
 
   const handleOpenBatchModal = async () => {
-    if (selectedRecords.length > 0) {
-      setBatchRecords(records);
+    if (allSearchableRecords && allSearchableRecords.length > 0) {
+      setBatchRecords(allSearchableRecords);
       setBatchModalOpen(true);
       return;
     }
@@ -215,41 +231,21 @@ export function DatabaseAssyView({
     setBatchModalOpen(true);
   };
 
-  const handleExportExcel = async () => {
-    const targets =
-      selectedRecords.length > 0
-        ? selectedRecords
-        : searchQuery.trim()
-        ? filteredRecords
-        : await fetchAllOrCurrent();
-    if (targets.length === 0) return;
-    exportDatabaseAssyExcel(targets, 'id');
+  const handleExportSingleRowExcel = async (rec: AssyRecord, layout: ExcelLayoutMode) => {
+    const fullRec = onEnsureFullRecord ? await onEnsureFullRecord(rec) : rec;
+    exportUmhExcel(fullRec, fullRec.params.allowanceMode, 'id', difficultyMatrix, layout);
     setFeedback(
-      `File Excel gabungan untuk ${targets.length} Assy (Ringkasan + Breakdown Proses REG/SMV + Detail per Assy) berhasil diunduh.`
+      `File Excel ${layout === 'summary' ? 'Ringkas' : 'Lengkap'} untuk ${fullRec.params.assyNo} berhasil diunduh.`
     );
-    setTimeout(() => setFeedback(null), 4000);
-  };
-
-  const handleOpenDailySummary = async () => {
-    const targets =
-      selectedRecords.length > 0
-        ? selectedRecords
-        : searchQuery.trim()
-        ? filteredRecords
-        : await fetchAllOrCurrent();
-    if (targets.length === 0) return;
-    onOpenDailySummaryPdf(targets);
-  };
-
-  const handleExportSingleRowExcel = (rec: AssyRecord) => {
-    exportUmhExcel(rec, rec.params.allowanceMode, 'id', difficultyMatrix);
-    setFeedback(`File Excel untuk ${rec.params.assyNo} berhasil diunduh.`);
     setTimeout(() => setFeedback(null), 3500);
   };
 
-  const handleExportSingleRowPdf = (rec: AssyRecord) => {
-    exportSingleAssyPdf(rec, rec.params.allowanceMode, 'summary', 'id', difficultyMatrix);
-    setFeedback(`File PDF ringkas untuk ${rec.params.assyNo} berhasil diunduh.`);
+  const handleExportSingleRowPdf = async (rec: AssyRecord, layout: PdfLayoutMode) => {
+    const fullRec = onEnsureFullRecord ? await onEnsureFullRecord(rec) : rec;
+    exportSingleAssyPdf(fullRec, fullRec.params.allowanceMode, layout, 'id', difficultyMatrix);
+    setFeedback(
+      `File PDF ${layout === 'summary' ? 'Ringkas' : 'Lengkap'} untuk ${fullRec.params.assyNo} berhasil diunduh.`
+    );
     setTimeout(() => setFeedback(null), 3500);
   };
 
@@ -347,60 +343,24 @@ export function DatabaseAssyView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <ActionMenu
-              label={
-                selectedRecords.length > 0
-                  ? `Ekspor (${selectedRecords.length})`
-                  : 'Ekspor'
-              }
-              ariaLabel="Menu ekspor Excel, PDF Ringkas, dan Batch ZIP"
-              triggerIcon={isBulkLoading ? Loader2 : Download}
-              triggerIconClassName={
-                isBulkLoading ? 'animate-spin text-[#1E3A8A]' : 'text-[#1E3A8A]'
-              }
+            <button
+              type="button"
               disabled={effectiveTotalCount === 0 || isBulkLoading}
-              menuWidthClass="w-72"
-              items={[
-                {
-                  id: 'export_excel_all',
-                  label:
-                    selectedRecords.length > 0
-                      ? `Excel Gabungan (${selectedRecords.length} Assy)`
-                      : searchQuery.trim() && filteredRecords.length > 0
-                      ? `Excel Gabungan (${filteredRecords.length} hasil cari)`
-                      : 'Excel Gabungan (.xlsx)',
-                  description: 'Rekap multi-sheet + breakdown proses REG/SMV',
-                  icon: FileSpreadsheet,
-                  iconClassName: 'text-[#047857]',
-                  onClick: () => void handleExportExcel(),
-                },
-                {
-                  id: 'export_pdf_summary',
-                  label:
-                    selectedRecords.length > 0
-                      ? `Laporan Harian PDF (${selectedRecords.length} Assy)`
-                      : searchQuery.trim() && filteredRecords.length > 0
-                      ? `Laporan Harian PDF (${filteredRecords.length} hasil cari)`
-                      : 'Laporan Harian PDF Ringkas',
-                  description: 'Tabel rekapitulasi 21 item proses per Assy',
-                  icon: FileText,
-                  iconClassName: 'text-[#1E3A8A]',
-                  onClick: () => void handleOpenDailySummary(),
-                },
-                {
-                  id: 'export_batch_zip',
-                  label:
-                    selectedRecords.length > 0
-                      ? `Batch Export ZIP (${selectedRecords.length} Assy)`
-                      : 'Batch Export ZIP (Per Assy)',
-                  description: 'File terpisah per Assy (Excel, PDF, atau keduanya)',
-                  icon: FolderArchive,
-                  iconClassName: 'text-slate-700',
-                  dividerBefore: true,
-                  onClick: () => void handleOpenBatchModal(),
-                },
-              ]}
-            />
+              onClick={() => void handleOpenBatchModal()}
+              title="Ekspor gabungan ke arsip ZIP (Excel / PDF)"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {isBulkLoading ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1E3A8A]" />
+              ) : (
+                <FolderArchive className="w-3.5 h-3.5 text-[#1E3A8A]" />
+              )}
+              <span>
+                {selectedRecords.length > 0
+                  ? `Export ZIP (${selectedRecords.length})`
+                  : 'Export ZIP'}
+              </span>
+            </button>
 
             <button
               type="button"
@@ -516,22 +476,6 @@ export function DatabaseAssyView({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => void handleExportExcel()}
-                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-white border border-emerald-300 text-[#047857] text-xs font-semibold hover:bg-emerald-50 cursor-pointer whitespace-nowrap"
-              >
-                <FileSpreadsheet className="w-3.5 h-3.5" />
-                <span>Excel ({selectedRecords.length})</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleOpenDailySummary()}
-                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-white border border-blue-300 text-[#1E3A8A] text-xs font-semibold hover:bg-blue-100 cursor-pointer whitespace-nowrap"
-              >
-                <FileText className="w-3.5 h-3.5" />
-                <span>PDF Ringkas ({selectedRecords.length})</span>
-              </button>
-              <button
-                type="button"
                 onClick={() => void handleOpenBatchModal()}
                 className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#1E3A8A] text-white text-xs font-semibold hover:bg-[#172E6E] cursor-pointer whitespace-nowrap"
               >
@@ -623,11 +567,16 @@ export function DatabaseAssyView({
                     return (
                       <tr
                         key={rec.id}
-                        className={`transition-colors ${
+                        onClick={() => onOpenDetail(rec)}
+                        title={`Klik untuk membuka preview & detail ${rec.params.assyNo}`}
+                        className={`cursor-pointer transition-colors ${
                           isSelected ? 'bg-blue-50/50 hover:bg-blue-50/80' : 'hover:bg-slate-50/90'
                         }`}
                       >
-                        <td className="py-3 pl-4 pr-2 w-10">
+                        <td
+                          className="py-3 pl-4 pr-2 w-10"
+                          onClick={(e) => e.stopPropagation()}
+                        >
                           <input
                             type="checkbox"
                             checked={isSelected}
@@ -707,44 +656,74 @@ export function DatabaseAssyView({
                             SMV {(smvAllowSec / 3600).toFixed(4)}
                           </div>
                         </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => onOpenDetail(rec)}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" />
-                              <span>Buka</span>
-                            </button>
+                        <td
+                          className="py-3 px-4 text-right whitespace-nowrap"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="inline-flex items-center justify-end gap-1">
+                            <ActionMenu
+                              compact
+                              fixedPosition
+                              label="XLS"
+                              menuWidthClass="w-60"
+                              ariaLabel={`Unduh Excel untuk ${rec.params.assyNo}`}
+                              triggerIcon={FileSpreadsheet}
+                              triggerIconClassName="text-[#047857]"
+                              triggerClassName="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-50/70 border border-emerald-200/80 text-[10px] font-bold font-mono-num text-[#047857] hover:bg-emerald-100/80 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                              items={[
+                                {
+                                  id: 'excel_summary',
+                                  label: 'Excel Ringkas',
+                                  description: 'Rekap 21 proses REG & SMV',
+                                  icon: FileSpreadsheet,
+                                  iconClassName: 'text-[#047857]',
+                                  onClick: () => void handleExportSingleRowExcel(rec, 'summary'),
+                                },
+                                {
+                                  id: 'excel_detailed',
+                                  label: 'Excel Lengkap',
+                                  description: 'Rekap + rincian seluruh sub-step',
+                                  icon: FileSpreadsheet,
+                                  iconClassName: 'text-[#047857]',
+                                  onClick: () => void handleExportSingleRowExcel(rec, 'detailed'),
+                                },
+                              ]}
+                            />
 
-                            <button
-                              type="button"
-                              onClick={() => handleExportSingleRowExcel(rec)}
-                              title={`Unduh Excel untuk ${rec.params.assyNo}`}
-                              aria-label={`Unduh Excel ${rec.params.assyNo}`}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-emerald-50 hover:border-emerald-300 hover:text-[#047857] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                            >
-                              <FileSpreadsheet className="w-3.5 h-3.5 text-[#047857]" />
-                              <span>Excel</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => handleExportSingleRowPdf(rec)}
-                              title={`Unduh PDF ringkas untuk ${rec.params.assyNo}`}
-                              aria-label={`Unduh PDF ${rec.params.assyNo}`}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-[#1E3A8A] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                            >
-                              <FileText className="w-3.5 h-3.5 text-[#1E3A8A]" />
-                              <span>PDF</span>
-                            </button>
+                            <ActionMenu
+                              compact
+                              fixedPosition
+                              label="PDF"
+                              menuWidthClass="w-60"
+                              ariaLabel={`Unduh PDF untuk ${rec.params.assyNo}`}
+                              triggerIcon={FileText}
+                              triggerIconClassName="text-[#1E3A8A]"
+                              triggerClassName="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-blue-50/70 border border-blue-200/80 text-[10px] font-bold font-mono-num text-[#1E3A8A] hover:bg-blue-100/80 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                              items={[
+                                {
+                                  id: 'pdf_summary',
+                                  label: 'PDF Ringkas',
+                                  description: '1 halaman A4 rekap 21 proses',
+                                  icon: FileText,
+                                  iconClassName: 'text-[#1E3A8A]',
+                                  onClick: () => void handleExportSingleRowPdf(rec, 'summary'),
+                                },
+                                {
+                                  id: 'pdf_detailed',
+                                  label: 'PDF Lengkap',
+                                  description: '21 proses + seluruh rincian sub-step',
+                                  icon: FileText,
+                                  iconClassName: 'text-[#1E3A8A]',
+                                  onClick: () => void handleExportSingleRowPdf(rec, 'detailed'),
+                                },
+                              ]}
+                            />
 
                             <ActionMenu
                               compact
                               kebabVertical
                               fixedPosition
-                              menuWidthClass="w-52"
+                              menuWidthClass="w-60"
                               ariaLabel={`Opsi lainnya untuk ${rec.params.assyNo}`}
                               items={[
                                 ...(onOpenSinglePdfPreview
@@ -895,6 +874,7 @@ export function DatabaseAssyView({
           records={batchRecords ?? records}
           initialSelectedIds={Array.from(activeSelectedIds)}
           difficultyMatrix={difficultyMatrix}
+          onResolveRecords={ensureFullMany}
           onClose={() => {
             setBatchModalOpen(false);
             setBatchRecords(null);

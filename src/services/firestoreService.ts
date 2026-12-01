@@ -7,6 +7,7 @@ import {
   deleteDoc,
   deleteField,
   doc,
+  documentId,
   getCountFromServer,
   getDoc,
   getDocs,
@@ -22,10 +23,11 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { upgradeLegacyCotMatrix, upgradeDifficultyMatrix } from '../data/cotMasterV2';
-import { upgradeAssemblyStdParams } from '../data/defaultStdDb';
+import { PROCESS_META, upgradeAssemblyStdParams } from '../data/defaultStdDb';
 import { calculateUmh, getAllowSecForMode } from '../engine/umhCalculator';
 import { OperationType, db, getLegacyDefaultDb, handleFirestoreError } from '../firebase';
 import {
+  AssyCatalogEntry,
   AssyRecord,
   AutoCutItem,
   FeederItem,
@@ -33,6 +35,7 @@ import {
   MasterChangeDiffItem,
   MasterChangeHistoryEntry,
   MasterChangeSource,
+  ProcessResult,
   RecycleBinItem,
   RecycleBinItemType,
   RecycleBinOriginalCollection,
@@ -125,7 +128,13 @@ export interface CloudMasterConfig {
   feederList: FeederItem[];
   pendingMasterSync?: boolean;
   updatedByName?: string;
+  catalogRevision?: string;
+  catalogReady?: boolean;
+  catalogShardCount?: number;
 }
+
+export const CATALOG_SHARD_SIZE = 900;
+const sessionInitializedUserUids = new Set<string>();
 
 const MAX_DOC_BYTES = 860_000; // Safe ceiling below Firestore's 1 MiB document limit
 
@@ -519,46 +528,76 @@ export async function initializeCloudWorkspace(
   const sharedMasterPath = `masterConfigs/${SHARED_MASTER_DOC_ID}`;
   let recycleBinCloudAvailable = true;
 
-  // 1. Ensure user profile exists (strictly owner-only PII)
-  try {
-    const userRef = doc(db, 'users', uid);
-    const userSnap = await getDoc(userRef);
-    const displayName = (user.displayName || '').slice(0, 120);
-    const email = (user.email || 'user@example.com').slice(0, 254);
-    const photoURL = (user.photoURL || '').slice(0, 1000);
-    const lastPicName = (actor.name || localState.lastPicName || '').slice(0, 120);
-
-    if (!userSnap.exists()) {
-      await setDoc(userRef, {
-        uid,
-        email,
-        ...(displayName ? { displayName } : {}),
-        ...(photoURL ? { photoURL } : {}),
-        ...(lastPicName ? { lastPicName } : {}),
-        pendingMasterSync: localState.pendingMasterSync,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(userRef, {
-        email,
-        ...(displayName ? { displayName } : {}),
-        ...(photoURL ? { photoURL } : {}),
-        ...(lastPicName ? { lastPicName } : {}),
-        updatedAt: serverTimestamp(),
-      });
+  // 1. Ensure user profile exists once per browser tab session (avoids redundant read+write on F5 reloads)
+  const sessionTabKey = `wh_cloud_user_init_${uid}`;
+  const alreadyInitializedInTab = (() => {
+    if (sessionInitializedUserUids.has(uid)) return true;
+    try {
+      return window.sessionStorage?.getItem(sessionTabKey) === '1';
+    } catch {
+      return false;
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, userPath);
+  })();
+
+  if (!alreadyInitializedInTab) {
+    try {
+      const userRef = doc(db, 'users', uid);
+      const userSnap = await getDoc(userRef);
+      const displayName = (user.displayName || '').slice(0, 120);
+      const email = (user.email || 'user@example.com').slice(0, 254);
+      const photoURL = (user.photoURL || '').slice(0, 1000);
+      const lastPicName = (actor.name || localState.lastPicName || '').slice(0, 120);
+
+      if (!userSnap.exists()) {
+        await setDoc(userRef, {
+          uid,
+          email,
+          ...(displayName ? { displayName } : {}),
+          ...(photoURL ? { photoURL } : {}),
+          ...(lastPicName ? { lastPicName } : {}),
+          pendingMasterSync: localState.pendingMasterSync,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const existingUser = userSnap.data() as Record<string, unknown>;
+        const needsUserUpdate =
+          existingUser.email !== email ||
+          (displayName && existingUser.displayName !== displayName) ||
+          (lastPicName && existingUser.lastPicName !== lastPicName);
+        if (needsUserUpdate) {
+          await updateDoc(userRef, {
+            email,
+            ...(displayName ? { displayName } : {}),
+            ...(photoURL ? { photoURL } : {}),
+            ...(lastPicName ? { lastPicName } : {}),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      sessionInitializedUserUids.add(uid);
+      try {
+        window.sessionStorage?.setItem(sessionTabKey, '1');
+      } catch {
+        // Ignore sessionStorage unavailability
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, userPath);
+    }
+  } else {
+    sessionInitializedUserUids.add(uid);
   }
 
-  // 2. Ensure shared master config (`masterConfigs/shared`) exists
-  //    If `shared` does not exist yet, migrate from legacy `masterConfigs/{uid}` if present, else seed from local state.
+  // 2. Ensure shared master config (`masterConfigs/shared`) exists.
+  //    If it ALREADY exists, skip all legacy seeding/migration probes to save Firestore reads.
+  let masterAlreadyInitialized = false;
   try {
     const sharedMasterRef = doc(db, 'masterConfigs', SHARED_MASTER_DOC_ID);
     const sharedMasterSnap = await getDoc(sharedMasterRef);
 
-    if (!sharedMasterSnap.exists()) {
+    if (sharedMasterSnap.exists()) {
+      masterAlreadyInitialized = true;
+    } else {
       let legacyData: Record<string, unknown> | null = null;
       try {
         const legacySnap = await getDoc(doc(db, 'masterConfigs', uid));
@@ -638,7 +677,11 @@ export async function initializeCloudWorkspace(
     handleFirestoreError(error, OperationType.WRITE, sharedMasterPath);
   }
 
-  // 3. Probe shared `/recycleBin` availability (lightweight limit 1 query)
+  if (masterAlreadyInitialized) {
+    return { recycleBinCloudAvailable };
+  }
+
+  // 3. Only on first-time workspace creation: probe shared `/recycleBin` availability
   try {
     await getDocs(query(collection(db, 'recycleBin'), limit(1)));
   } catch (probeErr) {
@@ -835,6 +878,10 @@ export function subscribeMasterConfig(
         pendingMasterSync:
           typeof d.pendingMasterSync === 'boolean' ? d.pendingMasterSync : undefined,
         updatedByName: typeof d.updatedByName === 'string' ? d.updatedByName : undefined,
+        catalogRevision: typeof d.catalogRevision === 'string' ? d.catalogRevision : undefined,
+        catalogReady: typeof d.catalogReady === 'boolean' ? d.catalogReady : undefined,
+        catalogShardCount:
+          typeof d.catalogShardCount === 'number' ? d.catalogShardCount : undefined,
       });
     },
     (error) => {
@@ -1056,6 +1103,335 @@ export async function fetchAllAssyRecordsFromCloud(
   }
 }
 
+export function assyRecordToCatalogEntry(rec: AssyRecord): AssyCatalogEntry {
+  const smv = rec.calculation.smv;
+  const regProcsById = new Map(rec.calculation.processes.map((p) => [p.processId, p]));
+  const procAllowSecs = PROCESS_META.map((meta) => {
+    const p = regProcsById.get(meta.id);
+    if (!p) return 0;
+    const val = getAllowSecForMode(
+      rec.params.allowanceMode,
+      p.baseSec,
+      p.allowByProcessSec,
+      p.allowByFinalSec
+    );
+    return Number(val.toFixed(2));
+  });
+
+  return {
+    id: rec.id,
+    assyNo: rec.params.assyNo,
+    customer: rec.params.customer || '',
+    masterCct: Number(rec.params.masterCct) || 0,
+    lot: Number(rec.params.lot ?? rec.calculation.lotMetrics?.effectiveLot ?? 15) || 15,
+    allowanceMode: rec.params.allowanceMode,
+    pfdAllowancePct: Number(rec.params.pfdAllowancePct) || 0,
+    ...(typeof rec.params.difficultyRating === 'number'
+      ? { difficultyRating: rec.params.difficultyRating }
+      : {}),
+    ...(typeof rec.calculation.difficultyPct === 'number'
+      ? { difficultyPct: Number(rec.calculation.difficultyPct.toFixed(3)) }
+      : {}),
+    ppcsCount: Array.isArray(rec.ppcsList) ? rec.ppcsList.length : 0,
+    totalBaseSec: Number((rec.calculation.totalBaseSec || 0).toFixed(2)),
+    totalAllowByProcessSec: Number((rec.calculation.totalAllowByProcessSec || 0).toFixed(2)),
+    totalAllowByFinalSec: Number((rec.calculation.totalAllowByFinalSec || 0).toFixed(2)),
+    smvBaseSec: Number((smv?.totalBaseSec ?? rec.calculation.totalBaseSec ?? 0).toFixed(2)),
+    smvAllowByProcessSec: Number(
+      (smv?.totalAllowByProcessSec ?? rec.calculation.totalAllowByProcessSec ?? 0).toFixed(2)
+    ),
+    smvAllowByFinalSec: Number(
+      (smv?.totalAllowByFinalSec ?? rec.calculation.totalAllowByFinalSec ?? 0).toFixed(2)
+    ),
+    procAllowSecs,
+    ...(rec.createdByName ? { createdByName: rec.createdByName } : {}),
+    ...(rec.updatedByName ? { updatedByName: rec.updatedByName } : {}),
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+  };
+}
+
+export function catalogEntryToStubAssyRecord(entry: AssyCatalogEntry): AssyRecord {
+  const procSecs = Array.isArray(entry.procAllowSecs) ? entry.procAllowSecs : [];
+  const processes: ProcessResult[] = PROCESS_META.map((meta, idx) => {
+    const val = Number(procSecs[idx]) || 0;
+    return {
+      processId: meta.id,
+      processName: meta.name,
+      jpName: meta.jp,
+      weight: meta.weight,
+      active: val > 0,
+      summaryNote: '',
+      baseSec: val,
+      allowByProcessSec: val,
+      allowByFinalSec: val,
+      subSteps: [],
+    };
+  });
+
+  const ppcsPlaceholderCount = Math.max(0, Number(entry.ppcsCount) || 0);
+  const ppcsPlaceholder: AssyRecord['ppcsList'] =
+    ppcsPlaceholderCount > 0
+      ? new Array(ppcsPlaceholderCount).fill(null).map((_, idx) => ({
+          assyNo: entry.assyNo,
+          cctNo: String(idx + 1),
+          kind: '',
+          sizeRaw: '',
+          colour: '',
+          isShield: false,
+          cl: 0,
+          from: '',
+          to: '',
+          jointNo: '',
+          twist: '',
+          tubeR: '',
+          tubeF: '',
+          hd: '',
+          sd: '',
+          termR: '',
+          markerR: '',
+          dcR: '',
+          accR1: '',
+          accR2: '',
+          termF: '',
+          markerF: '',
+          accF1: '',
+          accF2: '',
+          dcF: '',
+          rAf: false,
+          fAf: false,
+          rAc: false,
+          fAc: false,
+          af: '',
+          ag: '',
+        }))
+      : [];
+
+  return {
+    id: entry.id,
+    createdAt: entry.createdAt,
+    updatedAt: entry.updatedAt,
+    createdByName: entry.createdByName,
+    updatedByName: entry.updatedByName,
+    params: {
+      assyNo: entry.assyNo,
+      customer: entry.customer,
+      lot: entry.lot,
+      masterCct: entry.masterCct,
+      pfdAllowancePct: entry.pfdAllowancePct,
+      allowanceMode: entry.allowanceMode,
+      difficultyRating: entry.difficultyRating,
+    },
+    assemblyComponents: {
+      markerQty: 0,
+      spotTapeQty: 0,
+      namePlateQty: 0,
+      clipQty: 0,
+      clampQty: 0,
+    },
+    partList: [],
+    ppcsList: ppcsPlaceholder,
+    assemblyCotList: [],
+    terminalRatios: {},
+    calculation: {
+      lotMetrics: {
+        monthlyQty: 0,
+        dailyQty: 0,
+        rawLot: entry.lot,
+        effectiveLot: entry.lot,
+        isAutoCutActive: true,
+      },
+      totalBaseSec: entry.totalBaseSec,
+      totalAllowByProcessSec: entry.totalAllowByProcessSec,
+      totalAllowByFinalSec: entry.totalAllowByFinalSec,
+      processes,
+      twistBundlesCount: 0,
+      autoCutCandidateTerminals: [],
+      difficultyRating: entry.difficultyRating,
+      difficultyPct: entry.difficultyPct,
+      smv: {
+        totalBaseSec: entry.smvBaseSec,
+        totalAllowByProcessSec: entry.smvAllowByProcessSec,
+        totalAllowByFinalSec: entry.smvAllowByFinalSec,
+        processes,
+        twistBundlesCount: 0,
+      },
+    },
+    _isCatalogStub: true,
+  };
+}
+
+export async function fetchAssyCatalogFromCloud(): Promise<AssyCatalogEntry[]> {
+  try {
+    const snap = await getDocs(collection(db, 'assyCatalog'));
+    const allEntries: AssyCatalogEntry[] = [];
+    const shardDocs = [...snap.docs].sort((a, b) => {
+      const idxA = Number(a.data()?.shardIndex ?? 0);
+      const idxB = Number(b.data()?.shardIndex ?? 0);
+      return idxA - idxB;
+    });
+    shardDocs.forEach((docSnap) => {
+      const entries = docSnap.data()?.entries;
+      if (Array.isArray(entries)) {
+        entries.forEach((e) => {
+          if (e && typeof e === 'object' && e.id) {
+            allEntries.push(e as AssyCatalogEntry);
+          }
+        });
+      }
+    });
+    allEntries.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+    return allEntries;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'assyCatalog');
+  }
+}
+
+export async function syncAssyCatalogShardsInCloud(
+  actor: CloudActor,
+  entries: AssyCatalogEntry[],
+  prevShardCount = 0
+): Promise<{ revision: string; shardCount: number }> {
+  const revision = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`.slice(0, 64);
+  const sorted = [...entries].sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+  const totalShards = Math.max(1, Math.ceil(sorted.length / CATALOG_SHARD_SIZE));
+
+  try {
+    const existingShardSnap = await getDocs(collection(db, 'assyCatalog'));
+    const existingShardIds = new Set(existingShardSnap.docs.map((d) => d.id));
+
+    const batch = writeBatch(db);
+    for (let s = 0; s < totalShards; s += 1) {
+      const shardId = `shard_${s}`;
+      const slice = sorted.slice(s * CATALOG_SHARD_SIZE, (s + 1) * CATALOG_SHARD_SIZE);
+      const shardRef = doc(db, 'assyCatalog', shardId);
+      if (existingShardIds.has(shardId)) {
+        batch.update(shardRef, {
+          shardIndex: s,
+          revision,
+          entries: cleanForFirestore(slice),
+          updatedByUid: actor.uid,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(shardRef, {
+          id: shardId,
+          ownerId: actor.uid,
+          shardIndex: s,
+          revision,
+          entries: cleanForFirestore(slice),
+          updatedByUid: actor.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    existingShardIds.forEach((id) => {
+      const m = /^shard_(\d+)$/.exec(id);
+      if (!m || Number(m[1]) >= totalShards) {
+        batch.delete(doc(db, 'assyCatalog', id));
+      }
+    });
+    for (let s = totalShards; s < prevShardCount; s += 1) {
+      const staleId = `shard_${s}`;
+      if (existingShardIds.has(staleId)) {
+        batch.delete(doc(db, 'assyCatalog', staleId));
+      }
+    }
+
+    batch.update(doc(db, 'masterConfigs', SHARED_MASTER_DOC_ID), {
+      catalogRevision: revision,
+      catalogReady: true,
+      catalogShardCount: totalShards,
+      updatedByUid: actor.uid,
+      updatedByName: (actor.name || 'User').slice(0, 120),
+      updatedAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+    return { revision, shardCount: totalShards };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'assyCatalog');
+  }
+}
+
+export async function rebuildAssyCatalogFromCloud(
+  actor: CloudActor,
+  stdDb?: StdDatabase,
+  autoCutList?: AutoCutItem[],
+  feederList?: FeederItem[]
+): Promise<{ entries: AssyCatalogEntry[]; revision: string; shardCount: number; fullRecords: AssyRecord[] }> {
+  const fullRecords = await fetchAllAssyRecordsFromCloud(stdDb, autoCutList, feederList);
+  const entries = fullRecords.map((rec) => assyRecordToCatalogEntry(rec));
+  const { revision, shardCount } = await syncAssyCatalogShardsInCloud(actor, entries, 0);
+  return { entries, revision, shardCount, fullRecords };
+}
+
+export async function fetchAssyRecordByIdFromCloud(
+  docId: string,
+  stdDb?: StdDatabase,
+  autoCutList?: AutoCutItem[],
+  feederList?: FeederItem[]
+): Promise<AssyRecord | null> {
+  const cleanId = toSharedDocId(docId, 'assy');
+  const path = `assyRecords/${cleanId}`;
+  const recalcContext =
+    stdDb && autoCutList && feederList ? { stdDb, autoCutList, feederList } : undefined;
+  try {
+    const snap = await getDoc(doc(db, 'assyRecords', cleanId));
+    if (!snap.exists()) return null;
+    const rec = hydrateAssyRecordFromDoc(
+      snap.id,
+      snap.data() as Record<string, unknown>,
+      recalcContext
+    );
+    return rec.params?._recycleBinMeta ? null : rec;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function fetchAssyRecordsByIdsFromCloud(
+  ids: string[],
+  stdDb?: StdDatabase,
+  autoCutList?: AutoCutItem[],
+  feederList?: FeederItem[]
+): Promise<AssyRecord[]> {
+  const uniqueIds = Array.from(new Set(ids.map((id) => toSharedDocId(id, 'assy')).filter(Boolean)));
+  if (uniqueIds.length === 0) return [];
+  const recalcContext =
+    stdDb && autoCutList && feederList ? { stdDb, autoCutList, feederList } : undefined;
+  try {
+    const CHUNK = 30; // Firestore 'in' operator limit is 30
+    const chunks: string[][] = [];
+    for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+      chunks.push(uniqueIds.slice(i, i + CHUNK));
+    }
+    const snaps = await Promise.all(
+      chunks.map((chunk) =>
+        getDocs(query(collection(db, 'assyRecords'), where(documentId(), 'in', chunk)))
+      )
+    );
+    const out: AssyRecord[] = [];
+    snaps.forEach((snap) => {
+      snap.docs.forEach((docSnap) => {
+        const rec = hydrateAssyRecordFromDoc(
+          docSnap.id,
+          docSnap.data() as Record<string, unknown>,
+          recalcContext
+        );
+        if (!rec.params?._recycleBinMeta) {
+          out.push(rec);
+        }
+      });
+    });
+    return out;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'assyRecords');
+  }
+}
+
 /**
  * Checks Firestore server-side whether an Assy with the same `assyNo` already exists
  * across the entire shared database (not just the currently visible 33-row page).
@@ -1181,57 +1557,36 @@ export async function batchUpdateAssyRecordsInCloud(
   if (records.length === 0) return;
   const path = 'assyRecords';
   try {
-    // Check existence per docId in parallel chunks
-    const docIds = records.map((r) => toSharedDocId(r.id, 'assy'));
-    const existingMap = new Map<string, Record<string, unknown>>();
-    await Promise.all(
-      docIds.map(async (id) => {
-        const snap = await getDoc(doc(db, 'assyRecords', id));
-        if (snap.exists()) {
-          existingMap.set(id, snap.data() as Record<string, unknown>);
-        }
-      })
-    );
-
-    const CHUNK = 200;
+    // Write directly via batch.update (0 pre-reads!) in 400-doc chunks.
+    const CHUNK = 400;
     for (let i = 0; i < records.length; i += CHUNK) {
       const slice = records.slice(i, i + CHUNK);
       const batch = writeBatch(db);
       slice.forEach((rec) => {
         const docId = toSharedDocId(rec.id, 'assy');
         const ref = doc(db, 'assyRecords', docId);
-        const existingData = existingMap.get(docId);
-        const fields = buildAssyPayloadFields(actor, rec, docId, existingData);
-        if (existingData) {
-          const updateBody: Record<string, unknown> = {
-            assyNo: fields.assyNo,
-            assyNoNormalized: fields.assyNoNormalized,
-            customer: fields.customer,
-            params: fields.params,
-            assemblyComponents: fields.assemblyComponents,
-            partList: fields.partList,
-            ppcsList: fields.ppcsList,
-            assemblyCotList: fields.assemblyCotList,
-            terminalRatios: fields.terminalRatios,
-            calculation: fields.calculation,
-            updatedByUid: fields.updatedByUid,
-            updatedByName: fields.updatedByName,
-            ...(fields.updatedByEmail ? { updatedByEmail: fields.updatedByEmail } : {}),
-            updatedAt: serverTimestamp(),
-          };
-          if (!existingData.createdByUid && fields.createdByUid) {
-            updateBody.createdByUid = fields.createdByUid;
-            updateBody.createdByName = fields.createdByName;
-            if (fields.createdByEmail) updateBody.createdByEmail = fields.createdByEmail;
-          }
-          batch.update(ref, updateBody);
-        } else {
-          batch.set(ref, {
-            ...fields,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
+        const fields = buildAssyPayloadFields(actor, rec, docId, {
+          createdByUid: rec.createdByUid,
+          createdByName: rec.createdByName,
+          createdByEmail: rec.createdByEmail,
+        });
+        const updateBody: Record<string, unknown> = {
+          assyNo: fields.assyNo,
+          assyNoNormalized: fields.assyNoNormalized,
+          customer: fields.customer,
+          params: fields.params,
+          assemblyComponents: fields.assemblyComponents,
+          partList: fields.partList,
+          ppcsList: fields.ppcsList,
+          assemblyCotList: fields.assemblyCotList,
+          terminalRatios: fields.terminalRatios,
+          calculation: fields.calculation,
+          updatedByUid: fields.updatedByUid,
+          updatedByName: fields.updatedByName,
+          ...(fields.updatedByEmail ? { updatedByEmail: fields.updatedByEmail } : {}),
+          updatedAt: serverTimestamp(),
+        };
+        batch.update(ref, updateBody);
       });
       await batch.commit();
     }
@@ -1370,7 +1725,7 @@ export function subscribeRefreshHistory(
   onMasterHistory?: (entries: MasterChangeHistoryEntry[]) => void
 ) {
   const path = 'refreshHistory';
-  const q = query(collection(db, 'refreshHistory'));
+  const q = query(collection(db, 'refreshHistory'), orderBy('refreshedAt', 'desc'), limit(60));
   return onSnapshot(
     q,
     (snap) => {
@@ -1600,7 +1955,7 @@ export function subscribeRecycleBin(
   onError: (err: Error) => void
 ) {
   const path = 'recycleBin';
-  const q = query(collection(db, 'recycleBin'));
+  const q = query(collection(db, 'recycleBin'), orderBy('deletedAt', 'desc'), limit(60));
   const validTypes = new Set<string>([
     'assy_record',
     'refresh_history',
@@ -1763,21 +2118,28 @@ export async function replaceAllAssyRecordsInCloud(
   actor: CloudActor,
   existingRecords: AssyRecord[],
   newRecords: AssyRecord[],
-  useDedicatedRecycleBin = true
+  useDedicatedRecycleBin = true,
+  knownExistingIds?: Set<string>
 ): Promise<AssyRecord[]> {
   const path = 'assyRecords';
   try {
-    const existingSnap = await getDocs(collection(db, 'assyRecords'));
-    const cloudExistingMap = new Map<string, { raw: Record<string, unknown>; rec: AssyRecord }>();
-    existingSnap.forEach((docSnap) => {
-      const d = docSnap.data() as Record<string, unknown>;
-      cloudExistingMap.set(docSnap.id, {
-        raw: d,
-        rec: hydrateAssyRecordFromDoc(docSnap.id, d),
-      });
-    });
+    // Use catalog/passed IDs when available to avoid re-scanning the entire collection!
+    const existingIdSet = new Set<string>();
+    const existingRawMap = new Map<string, AssyRecord>();
 
-    const batch = writeBatch(db);
+    if (knownExistingIds) {
+      knownExistingIds.forEach((id) => existingIdSet.add(toSharedDocId(id, 'assy')));
+      existingRecords.forEach((r) => existingRawMap.set(toSharedDocId(r.id, 'assy'), r));
+    } else {
+      existingRecords.forEach((r) => {
+        const docId = toSharedDocId(r.id, 'assy');
+        existingIdSet.add(docId);
+        existingRawMap.set(docId, r);
+      });
+    }
+
+    type WriteOp = (batch: ReturnType<typeof writeBatch>) => void;
+    const ops: WriteOp[] = [];
     const newDocIds = new Set<string>();
     const resultRecords: AssyRecord[] = [];
 
@@ -1786,10 +2148,22 @@ export async function replaceAllAssyRecordsInCloud(
       newDocIds.add(docId);
       const { _recycleBinMeta: _omit, ...cleanParams } = rec.params;
       const cleanRec = { ...rec, params: cleanParams };
-      const existingEntry = cloudExistingMap.get(docId);
-      const fields = buildAssyPayloadFields(actor, cleanRec, docId, existingEntry?.raw);
+      const existingRec = existingRawMap.get(docId);
+      const existsInCloud = existingIdSet.has(docId);
+      const fields = buildAssyPayloadFields(
+        actor,
+        cleanRec,
+        docId,
+        existsInCloud
+          ? {
+              createdByUid: existingRec?.createdByUid || cleanRec.createdByUid,
+              createdByName: existingRec?.createdByName || cleanRec.createdByName,
+              createdByEmail: existingRec?.createdByEmail || cleanRec.createdByEmail,
+            }
+          : undefined
+      );
       const ref = doc(db, 'assyRecords', docId);
-      if (existingEntry) {
+      if (existsInCloud) {
         const updateBody: Record<string, unknown> = {
           assyNo: fields.assyNo,
           assyNoNormalized: fields.assyNoNormalized,
@@ -1806,18 +2180,15 @@ export async function replaceAllAssyRecordsInCloud(
           ...(fields.updatedByEmail ? { updatedByEmail: fields.updatedByEmail } : {}),
           updatedAt: serverTimestamp(),
         };
-        if (!existingEntry.raw.createdByUid && fields.createdByUid) {
-          updateBody.createdByUid = fields.createdByUid;
-          updateBody.createdByName = fields.createdByName;
-          if (fields.createdByEmail) updateBody.createdByEmail = fields.createdByEmail;
-        }
-        batch.update(ref, updateBody);
+        ops.push((b) => b.update(ref, updateBody));
       } else {
-        batch.set(ref, {
-          ...fields,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        ops.push((b) =>
+          b.set(ref, {
+            ...fields,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+        );
       }
       resultRecords.push({
         ...cleanRec,
@@ -1829,42 +2200,62 @@ export async function replaceAllAssyRecordsInCloud(
       });
     });
 
-    const localMap = new Map(existingRecords.map((r) => [toSharedDocId(r.id, 'assy'), r]));
-    cloudExistingMap.forEach(({ rec: cloudRec }, docId) => {
-      if (cloudRec.params?._recycleBinMeta) return;
+    existingIdSet.forEach((docId) => {
       if (!newDocIds.has(docId)) {
-        const snapshotRec = localMap.get(docId) ?? cloudRec;
-        const binItem = buildRecycleBinItemFromAssy(snapshotRec);
-        if (useDedicatedRecycleBin) {
-          const binDocId = toSharedDocId(binItem.id, 'bin_assy');
-          batch.set(
-            doc(db, 'recycleBin', binDocId),
-            buildRecycleBinFirestoreDoc(actor.uid, { ...binItem, originalId: docId }, binDocId)
-          );
-          batch.delete(doc(db, 'assyRecords', docId));
+        const snapshotRec = existingRawMap.get(docId);
+        if (snapshotRec && !snapshotRec.params?._recycleBinMeta) {
+          const binItem = buildRecycleBinItemFromAssy(snapshotRec);
+          if (useDedicatedRecycleBin) {
+            const binDocId = toSharedDocId(binItem.id, 'bin_assy');
+            ops.push((b) =>
+              b.set(
+                doc(db, 'recycleBin', binDocId),
+                buildRecycleBinFirestoreDoc(actor.uid, { ...binItem, originalId: docId }, binDocId)
+              )
+            );
+            ops.push((b) => b.delete(doc(db, 'assyRecords', docId)));
+          } else {
+            ops.push((b) =>
+              b.update(doc(db, 'assyRecords', docId), {
+                params: cleanForFirestore({
+                  ...snapshotRec.params,
+                  _recycleBinMeta: {
+                    binId: `inplace_${docId}`,
+                    deletedAt: binItem.deletedAt,
+                  },
+                }),
+                updatedByUid: actor.uid,
+                updatedByName: actor.name,
+                updatedAt: serverTimestamp(),
+              })
+            );
+          }
         } else {
-          batch.update(doc(db, 'assyRecords', docId), {
-            params: cleanForFirestore({
-              ...snapshotRec.params,
-              _recycleBinMeta: {
-                binId: `inplace_${docId}`,
-                deletedAt: binItem.deletedAt,
-              },
-            }),
-            updatedByUid: actor.uid,
-            updatedByName: actor.name,
-            updatedAt: serverTimestamp(),
-          });
+          ops.push((b) => b.delete(doc(db, 'assyRecords', docId)));
         }
       }
     });
 
-    await batch.commit();
+    // Commit in chunks of 400 ops (strictly below Firestore's 500-op WriteBatch limit)
+    const CHUNK = 400;
+    for (let i = 0; i < ops.length; i += CHUNK) {
+      const batch = writeBatch(db);
+      ops.slice(i, i + CHUNK).forEach((apply) => apply(batch));
+      await batch.commit();
+    }
+
     return resultRecords;
   } catch (error) {
     if (useDedicatedRecycleBin && isPermissionDeniedError(error)) {
-      return replaceAllAssyRecordsInCloud(actor, existingRecords, newRecords, false);
+      return replaceAllAssyRecordsInCloud(
+        actor,
+        existingRecords,
+        newRecords,
+        false,
+        knownExistingIds
+      );
     }
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
+

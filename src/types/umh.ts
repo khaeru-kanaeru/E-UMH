@@ -17,6 +17,7 @@ export interface AssyParams {
   pfdAllowancePct: number;
   allowanceMode: AllowanceMode;
   difficultyRating?: number;
+  housingInsertRatioPct?: number;
   _recycleBinMeta?: {
     binId: string;
     deletedAt: string;
@@ -210,6 +211,31 @@ export interface AssyInputPayload {
 
 export interface AssyRecord extends AssyInputPayload {
   calculation: CalculationResult;
+  _isCatalogStub?: boolean;
+}
+
+export interface AssyCatalogEntry {
+  id: string;
+  assyNo: string;
+  customer: string;
+  masterCct: number;
+  lot: number;
+  allowanceMode: AllowanceMode;
+  pfdAllowancePct: number;
+  difficultyRating?: number;
+  difficultyPct?: number;
+  ppcsCount: number;
+  totalBaseSec: number;
+  totalAllowByProcessSec: number;
+  totalAllowByFinalSec: number;
+  smvBaseSec: number;
+  smvAllowByProcessSec: number;
+  smvAllowByFinalSec: number;
+  procAllowSecs?: number[];
+  createdByName?: string;
+  updatedByName?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface SubStepDiff {

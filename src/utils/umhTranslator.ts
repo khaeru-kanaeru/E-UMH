@@ -146,6 +146,9 @@ const STAGE_LABELS: Record<string, Record<UiLang, string>> = {
   'Over 100 CCT': { id: '100 CCT ke Atas', en: 'Over 100 CCT', jp: '100CCT以上' },
   Accessories: { id: 'Aksesoris', en: 'Accessories', jp: '副資材取付' },
   Master_COT_V2: { id: 'Taping COT (Master_COT_V2)', en: 'COT Taping (Master_COT_V2)', jp: 'COTテープ巻き (Master_COT_V2)' },
+  'Pemasangan COT': { id: 'Pemasangan COT', en: 'COT Installation', jp: 'COT取付' },
+  'Spot Tape': { id: 'Spot Tape', en: 'Spot Tape', jp: 'スポットテープ' },
+  'Insert Terminal': { id: 'Insert Terminal', en: 'Terminal Insertion', jp: '端子挿入' },
   Inspection: { id: 'Inspeksi', en: 'Inspection', jp: '検査' },
   Main: { id: 'Proses Utama', en: 'Main', jp: '本作業' },
 };
@@ -540,6 +543,31 @@ const SUBSTEP_EXACT: Record<string, Record<UiLang, string>> = {
     id: 'Pemasangan & taping Corrugated Tube / COT (per C)',
     en: 'Taping COT (per C)',
     jp: 'コルゲートチューブ（COT）巻き（C別）',
+  },
+  'Taping Pre-COT (Full/Half 25mm/Spot 150mm + 3.5s, per DIA)': {
+    id: 'Taping Pre-COT (Full/Half 25mm/Spot 150mm + 3.5s, per DIA)',
+    en: 'Pre-COT Taping (Avg Full/Half 25mm/Spot 150mm + 3.5s, per DIA)',
+    jp: 'Pre-COTテープ巻き（Full/Half/Spot平均+3.5秒、DIA別）',
+  },
+  'Taping Point / Ujung COT (Tube No: angka)': {
+    id: 'Taping Point / Ujung COT (Tube No: angka)',
+    en: 'COT Point / End Taping (Tube No: numeric)',
+    jp: 'COTポイント・端部テープ巻き（Tube No数字）',
+  },
+  'Taping Branch / Cabang COT (Tube No: huruf, 2× Point)': {
+    id: 'Taping Branch / Cabang COT (Tube No: huruf, 2× Point)',
+    en: 'COT Branch Taping (Tube No: alpha, 2× Point)',
+    jp: 'COT分岐部テープ巻き（Tube No英字・ポイント2倍）',
+  },
+  'Taping Spot Tape Assembly (ns)': {
+    id: 'Taping Spot Tape Assembly (ns)',
+    en: 'Assembly Spot Tape Taping (ns)',
+    jp: 'アッセンブリ スポットテープ貼付（ns）',
+  },
+  'Insert Terminal di Assembling (rasio sisa Housing)': {
+    id: 'Insert Terminal di Assembling (rasio sisa Housing)',
+    en: 'Insert Terminal at Assembly (remainder of Housing ratio)',
+    jp: 'アッセンブリ工程 端子挿入（ハウジング残比率分）',
   },
   'Pasang & Taping Pre-COT (Full/Half 25mm/Spot 150mm + 3.5s, per DIA)': {
     id: 'Pasang & Taping Pre-COT (Full/Half 25mm/Spot 150mm + 3.5s, per DIA)',

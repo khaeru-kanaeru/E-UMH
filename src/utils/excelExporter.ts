@@ -122,11 +122,14 @@ function applyRowStyle(ws: any, rowIdx: number, stylesArr: any[]) {
   });
 }
 
+export type ExcelLayoutMode = 'summary' | 'detailed';
+
 export function buildUmhExcelWorkbook(
   record: AssyRecord,
   activeMode: AllowanceMode,
   lang: UiLang = 'id',
-  difficultyMatrix?: number[][]
+  difficultyMatrix?: number[][],
+  layout: ExcelLayoutMode = 'detailed'
 ) {
   const wb = XLSX.utils.book_new();
   const { params } = record;
@@ -541,8 +544,10 @@ export function buildUmhExcelWorkbook(
     });
   };
 
-  appendDetailSheets('REG', regCalc);
-  appendDetailSheets('SMV', smvCalc);
+  if (layout === 'detailed') {
+    appendDetailSheets('REG', regCalc);
+    appendDetailSheets('SMV', smvCalc);
+  }
 
   return wb;
 }
@@ -551,9 +556,10 @@ export function buildUmhExcelBuffer(
   record: AssyRecord,
   activeMode: AllowanceMode,
   lang: UiLang = 'id',
-  difficultyMatrix?: number[][]
+  difficultyMatrix?: number[][],
+  layout: ExcelLayoutMode = 'detailed'
 ): Uint8Array {
-  const wb = buildUmhExcelWorkbook(record, activeMode, lang, difficultyMatrix);
+  const wb = buildUmhExcelWorkbook(record, activeMode, lang, difficultyMatrix, layout);
   const out = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer | Uint8Array;
   return out instanceof Uint8Array ? out : new Uint8Array(out);
 }
@@ -562,11 +568,13 @@ export function exportUmhExcel(
   record: AssyRecord,
   activeMode: AllowanceMode,
   lang: UiLang = 'id',
-  difficultyMatrix?: number[][]
+  difficultyMatrix?: number[][],
+  layout: ExcelLayoutMode = 'detailed'
 ): void {
-  const wb = buildUmhExcelWorkbook(record, activeMode, lang, difficultyMatrix);
+  const wb = buildUmhExcelWorkbook(record, activeMode, lang, difficultyMatrix, layout);
   const safeAssy = (record.params.assyNo || 'Assy').replace(/[^a-zA-Z0-9_-]/g, '_');
-  XLSX.writeFile(wb, `STD_UMH_${safeAssy}.xlsx`);
+  const suffix = layout === 'summary' ? '_Summary' : '';
+  XLSX.writeFile(wb, `STD_UMH_${safeAssy}${suffix}.xlsx`);
 }
 
 function getActiveAllowSec(

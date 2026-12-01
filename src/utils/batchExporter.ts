@@ -1,7 +1,7 @@
 import JSZip from 'jszip';
 import { buildExportRecordForMode } from '../engine/umhCalculator';
 import { AllowanceMode, AssyRecord, UiLang } from '../types/umh';
-import { buildUmhExcelBuffer } from './excelExporter';
+import { buildUmhExcelBuffer, ExcelLayoutMode } from './excelExporter';
 import { buildSingleAssyPdfBuffer, PdfLayoutMode } from './pdfExporter';
 
 export type BatchExportFormat = 'excel' | 'pdf' | 'both';
@@ -16,8 +16,9 @@ export interface BatchExportProgress {
 export interface BatchExportOptions {
   records: AssyRecord[];
   format: BatchExportFormat;
+  excelLayout?: ExcelLayoutMode;
   pdfLayout: PdfLayoutMode;
-  allowanceStrategy: 'per_assy' | AllowanceMode;
+  allowanceStrategy?: 'per_assy' | AllowanceMode;
   overridePct?: number;
   lang: UiLang;
   difficultyMatrix?: number[][];
@@ -65,8 +66,9 @@ export async function exportBatchAssyZip(
   const {
     records,
     format,
+    excelLayout = 'detailed',
     pdfLayout,
-    allowanceStrategy,
+    allowanceStrategy = 'per_assy',
     overridePct,
     lang,
     difficultyMatrix,
@@ -90,6 +92,7 @@ export async function exportBatchAssyZip(
   let excelCount = 0;
   let pdfCount = 0;
 
+  const excelSuffix = excelLayout === 'summary' ? '_Summary' : '_Lengkap';
   const pdfSuffix = pdfLayout === 'summary' ? '_Summary' : '_Lengkap';
 
   for (let i = 0; i < records.length; i++) {
@@ -122,9 +125,14 @@ export async function exportBatchAssyZip(
         preparedRec,
         effectiveMode,
         lang,
-        difficultyMatrix
+        difficultyMatrix,
+        excelLayout
       );
-      const excelName = getUniqueFileName(usedExcelNames, `STD_UMH_${safeAssy}`, 'xlsx');
+      const excelName = getUniqueFileName(
+        usedExcelNames,
+        `STD_UMH_${safeAssy}${excelSuffix}`,
+        'xlsx'
+      );
       excelFolder.file(excelName, excelBytes);
       excelCount += 1;
     }
