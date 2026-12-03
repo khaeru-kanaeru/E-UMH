@@ -2,6 +2,7 @@ import {
   upgradeDifficultyMatrix,
   upgradeLegacyCotMatrix,
 } from '../data/cotMasterV2';
+import { upgradeVoMatrix } from '../data/voMaster';
 import {
   DEFAULT_AUTO_CUT_LIST,
   DEFAULT_FEEDER_LIST,
@@ -175,6 +176,7 @@ function normalizeStdDb(saved: Partial<StdDatabase> | undefined | null): StdData
         ? saved.mcMatrix
         : structuredClone(DEFAULT_STD_DATABASE.mcMatrix),
       cotMatrix: upgradeLegacyCotMatrix(saved.cotMatrix),
+      voMatrix: upgradeVoMatrix(saved.voMatrix),
       difficultyMatrix: upgradeDifficultyMatrix(saved.difficultyMatrix),
     };
   }

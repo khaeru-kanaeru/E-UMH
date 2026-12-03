@@ -2079,6 +2079,7 @@ export default function App() {
           autoCutList={autoCutList}
           feederList={feederList}
           cotMatrix={stdDb.cotMatrix}
+          voMatrix={stdDb.voMatrix}
           defaultLot={getDefaultLotFromStdDb(stdDb)}
           onCheckDuplicateAssy={handleCheckDuplicateAssy}
           onClose={() => {

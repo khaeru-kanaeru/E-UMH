@@ -104,7 +104,13 @@ export function exportStdParamsTemplateXlsx(stdDb: StdDatabase): void {
     const ws = XLSX.utils.aoa_to_sheet(rows);
     const firstColWch = cfg.key === 'difficultyMatrix' ? 42 : 16;
     const colWch =
-      cfg.key === 'cotMatrix' ? 20 : cfg.key === 'difficultyMatrix' ? 18 : 14;
+      cfg.key === 'cotMatrix'
+        ? 20
+        : cfg.key === 'voMatrix'
+        ? 15
+        : cfg.key === 'difficultyMatrix'
+        ? 18
+        : 14;
     ws['!cols'] = [{ wch: firstColWch }, ...cfg.colLabels.map(() => ({ wch: colWch }))];
     styleSheetHeader(ws, cfg.colLabels.length + 1, 0);
 
@@ -205,6 +211,7 @@ export async function parseStdParamsExcelFile(
       if (cfg.key === 'saMatrix' && /semi/i.test(normSheet)) return true;
       if (cfg.key === 'mcMatrix' && /manual|air/i.test(normSheet)) return true;
       if (cfg.key === 'cotMatrix' && /\bcot\b|master[\s_-]*cot/i.test(normSheet)) return true;
+      if (cfg.key === 'voMatrix' && /\bvo\b|vinyl\s*tube|matriks\s*vo/i.test(normSheet)) return true;
       if (
         cfg.key === 'difficultyMatrix' &&
         /kesulitan|difficulty|bintang|star/i.test(normSheet)
@@ -218,8 +225,13 @@ export async function parseStdParamsExcelFile(
       let headerRow = -1;
       for (let r = 0; r < Math.min(grid.length, 10); r++) {
         const firstCell = normStr(grid[r]?.[0]);
-        if (matchedMatrixCfg.key === 'cotMatrix') {
-          if (firstCell === 'dia' || firstCell.includes('diameter') || firstCell === 'kode dia') {
+        if (matchedMatrixCfg.key === 'cotMatrix' || matchedMatrixCfg.key === 'voMatrix') {
+          if (
+            firstCell === 'dia' ||
+            firstCell.includes('dia') ||
+            firstCell.includes('diameter') ||
+            firstCell === 'kode dia'
+          ) {
             headerRow = r;
             break;
           }
@@ -241,7 +253,7 @@ export async function parseStdParamsExcelFile(
       if (headerRow >= 0) {
         let updatedAnyCell = false;
         const targetMat = nextDb[matchedMatrixCfg.key];
-        if (matchedMatrixCfg.key === 'cotMatrix') {
+        if (matchedMatrixCfg.key === 'cotMatrix' || matchedMatrixCfg.key === 'voMatrix') {
           const diaToIdx = new Map(
             matchedMatrixCfg.rowLabels.map((lbl, idx) => [lbl.toUpperCase(), idx])
           );

@@ -132,6 +132,7 @@ export interface StdDatabase {
   saMatrix: number[][];
   mcMatrix: number[][];
   cotMatrix: number[][];
+  voMatrix: number[][];
   difficultyMatrix: number[][];
 }
 

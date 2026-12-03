@@ -122,9 +122,11 @@ const STAGE_LABELS: Record<string, Record<UiLang, string>> = {
   After: { id: 'Sesudah Proses', en: 'After', jp: '後作業' },
   'Wire Seal': { id: 'Wire Seal', en: 'Wire Seal', jp: 'ワイヤーシール' },
   Marker: { id: 'Marker', en: 'Marker', jp: 'マーカー' },
+  'Heatgun Marker': { id: 'Heatgun Marker', en: 'Heatgun Marker', jp: 'マーカー加熱収縮' },
   'Heat Shrink': { id: 'Heat Shrink Tube', en: 'Heat Shrink', jp: '収縮チューブ' },
   Sleeve: { id: 'Sleeve', en: 'Sleeve', jp: 'スリーブ' },
   'Vinyl Tube': { id: 'Vinyl Tube', en: 'Vinyl Tube', jp: 'ビニルチューブ' },
+  'Vinyl Tube (VO)': { id: 'Vinyl Tube (VO)', en: 'Vinyl Tube (VO)', jp: 'ビニルチューブ (VO)' },
   'Main Crimping': { id: 'Proses Utama Crimping', en: 'Main Crimping', jp: '本作業（圧着）' },
   'Main Twist': { id: 'Proses Utama Twist', en: 'Main Twist', jp: '本作業（ツイスト）' },
   'Main Pre-Joint': { id: 'Proses Utama Pra-Joint', en: 'Main Pre-Joint', jp: '本作業（ジョイント前）' },
@@ -699,6 +701,26 @@ const SUBSTEP_EXACT: Record<string, Record<UiLang, string>> = {
     en: 'Checker Logarithmic LN (>=200 CCT)',
     jp: '導通検査 対数式LN（200CCT以上）',
   },
+  'Before: Ambil kabel, buka ikatan & siapkan heatgun (per CCT)': {
+    id: 'Before: Ambil kabel, buka ikatan & siapkan heatgun (per CCT)',
+    en: 'Before: Take wires, untie band & prepare heat gun (per CCT)',
+    jp: '前作業：電線取出し・結束解き・ヒートガン準備（CCT別）',
+  },
+  'Main: Heating marker tube terpasang (tanpa step pasang)': {
+    id: 'Main: Heating marker tube terpasang (tanpa step pasang)',
+    en: 'Main: Heatgun shrinking pre-installed marker tubes (heating only)',
+    jp: '本作業：取付済マーカーチューブ加熱収縮（挿入工程なし）',
+  },
+  'After: Ikat kabel, tanda tangan WOS & gantung (per CCT)': {
+    id: 'After: Ikat kabel, tanda tangan WOS & gantung (per CCT)',
+    en: 'After: Bundle wires, sign WOS & hang wires (per CCT)',
+    jp: '後作業：電線結束・WOS記入・ハンガー掛け（CCT別）',
+  },
+  'Heating marker tube terpasang (tanpa step pasang)': {
+    id: 'Heating marker tube terpasang (tanpa step pasang)',
+    en: 'Heatgun shrinking pre-installed marker tubes (heating only)',
+    jp: '取付済マーカーチューブ加熱収縮（挿入工程なし）',
+  },
   'Finishing formula (0.00002*CCT + 0.0025)*86400': {
     id: 'Rumus finishing akhir (0.00002×CCT + 0.0025)×86400',
     en: 'Finishing formula (0.00002*CCT + 0.0025)*86400',
@@ -772,6 +794,19 @@ export function translateSubStepName(name: string, lang: UiLang): string {
     if (lang === 'id') return `Setting Wires on Board (${mSettingBoard[1]})`;
     if (lang === 'en') return `Setting Wires on Board (${mSettingBoard[1]})`;
     return `治具板への電線布線（${mSettingBoard[1]}）`;
+  }
+
+  const mVo = name.match(/^Pemasangan VO Vinyl Tube(?: di (Housing|Assembling))? \((.+)\)$/);
+  if (mVo) {
+    const loc = mVo[1];
+    const detail = mVo[2];
+    if (lang === 'id') return name;
+    if (lang === 'en') {
+      const locEn = loc === 'Housing' ? ' in Housing' : loc === 'Assembling' ? ' in Assembly' : '';
+      return `VO Vinyl Tube Installation${locEn} (${detail})`;
+    }
+    const locJp = loc === 'Housing' ? '（ハウジング）' : loc === 'Assembling' ? '（アッセンブリ）' : '';
+    return `VOビニルチューブ挿入${locJp}（${detail}）`;
   }
 
   return name;

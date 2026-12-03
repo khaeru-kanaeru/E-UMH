@@ -256,6 +256,10 @@ export function StdParamsView({
       const fracLen = str.includes('.') ? str.split('.')[1].length : 0;
       return val.toFixed(Math.max(minDecimals, Math.min(fracLen, 6)));
     }
+    if (key === 'voMatrix') {
+      if (colIdx === 8) return `${val.toFixed(2)}×`;
+      return `${val.toFixed(1)}s`;
+    }
     if (key === 'difficultyMatrix') {
       return `+${val.toFixed(2)}%`;
     }
@@ -652,6 +656,20 @@ export function StdParamsView({
                   </p>
                   <p className="text-slate-500">
                     Point, Branch, dan Spot Tape (ns) dipisah menjadi substep masing-masing pada Proses #17. Rasio Terminal Insert di Housing (%) membagi waktu Insert Terminal (hs_m3) antara Housing (#16) dan Assembling (#17).
+                  </p>
+                </div>
+              )}
+
+              {selectedMatrix === 'voMatrix' && (
+                <div className="mt-4 rounded-xl bg-blue-50/50 border border-blue-200/80 px-4 py-3 text-[11px] text-slate-700 space-y-1">
+                  <p className="font-semibold text-[#1E3A8A]">
+                    Rumus Pemasangan VO (Vinyl Tube Non-Slit — VOB / VOX) dari Sheet COT:
+                  </p>
+                  <p className="font-mono-num text-slate-800">
+                    VOX = Matriks_VO[DIA][Jenjang_Panjang] × Qty &nbsp;|&nbsp; VOB = VOX × Faktor_VOB (VOB lebih sulit dari VOX)
+                  </p>
+                  <p className="text-slate-600">
+                    Routing otomatis berdasarkan kolom <strong>Supply</strong> di sheet COT: <strong>PP</strong> → Manual-Accesary (#5), <strong>H</strong> → Housing (#16), <strong>A</strong> → Assembly (#17). Diameter kecil pendek = mudah, kecil panjang = sangat susah, besar pendek = sangat mudah, besar panjang = tetap susah.
                   </p>
                 </div>
               )}

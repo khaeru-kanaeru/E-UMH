@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { calculateCotTapingV2Summary } from '../data/cotMasterV2';
+import { calculateVoSummary } from '../data/voMaster';
 import {
   DEFAULT_LOT_SIZE,
   extractAutoCutCandidateTerminals,
@@ -77,6 +78,7 @@ interface InputWizardModalProps {
   autoCutList: AutoCutItem[];
   feederList: FeederItem[];
   cotMatrix?: number[][];
+  voMatrix?: number[][];
   defaultLot?: number;
   onCheckDuplicateAssy?: (assyNo: string, excludeId?: string) => Promise<DuplicateAssyMatch | null>;
   onClose: () => void;
@@ -88,6 +90,7 @@ export function InputWizardModal({
   autoCutList,
   feederList,
   cotMatrix,
+  voMatrix,
   defaultLot = DEFAULT_LOT_SIZE,
   onCheckDuplicateAssy,
   onClose,
@@ -341,6 +344,11 @@ export function InputWizardModal({
   const cotV2Summary = useMemo(
     () => calculateCotTapingV2Summary(assemblyCotList, partList, cotMatrix),
     [assemblyCotList, partList, cotMatrix]
+  );
+
+  const voSummary = useMemo(
+    () => calculateVoSummary(assemblyCotList, partList, voMatrix),
+    [assemblyCotList, partList, voMatrix]
   );
 
   const cotSummary = useMemo(() => {
@@ -2519,8 +2527,83 @@ export function InputWizardModal({
                 )}
 
                 {previewTarget === 'assembly' && (
-                  cotV2Summary.hasCotV2Rows ? (
-                    <div className="space-y-3">
+                  cotV2Summary.hasCotV2Rows || voSummary.hasVoRows ? (
+                    <div className="space-y-4">
+                      {voSummary.hasVoRows && (
+                        <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-3 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <p className="font-bold text-[#1E3A8A]">
+                              Deteksi Pemasangan VO (Vinyl Tube Non-Slit) dari Sheet COT ({voSummary.totalPieces} pcs · VOB: {voSummary.vobPieces}, VOX: {voSummary.voxPieces})
+                            </p>
+                            <div className="flex flex-wrap items-center gap-1.5 font-mono-num text-[11px]">
+                              <span className="px-2 py-0.5 rounded bg-white border border-blue-200 text-slate-800">
+                                PP (Manual-Acc): <strong>{voSummary.pp.totalPieces}</strong> ({voSummary.pp.totalSec.toFixed(1)}s)
+                              </span>
+                              <span className="px-2 py-0.5 rounded bg-white border border-emerald-200 text-emerald-800">
+                                H (Housing): <strong>{voSummary.h.totalPieces}</strong> ({voSummary.h.totalSec.toFixed(1)}s)
+                              </span>
+                              <span className="px-2 py-0.5 rounded bg-white border border-amber-200 text-amber-800">
+                                A (Assembly): <strong>{voSummary.a.totalPieces}</strong> ({voSummary.a.totalSec.toFixed(1)}s)
+                              </span>
+                            </div>
+                          </div>
+                          <div className="overflow-x-auto bg-white rounded-lg border border-slate-200">
+                            <table className="w-full text-left text-xs border-collapse">
+                              <thead>
+                                <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                                  <th className="py-1.5 px-2">No</th>
+                                  <th className="py-1.5 px-2">Tube Name</th>
+                                  <th className="py-1.5 px-2">Jenis</th>
+                                  <th className="py-1.5 px-2">DIA</th>
+                                  <th className="py-1.5 px-2 text-right">Length (mm)</th>
+                                  <th className="py-1.5 px-2 text-right">Qty</th>
+                                  <th className="py-1.5 px-2">Supply → Proses</th>
+                                  <th className="py-1.5 px-2 text-right">Rate (s/pcs)</th>
+                                  <th className="py-1.5 px-2 text-right">Total (s)</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100 font-mono-num">
+                                {voSummary.rows.map((vr, idx) => (
+                                  <tr key={idx}>
+                                    <td className="py-1.5 px-2">{idx + 1}</td>
+                                    <td className="py-1.5 px-2 font-sans font-medium text-slate-800">
+                                      {vr.row.tubeName || vr.row.partName || '-'}
+                                    </td>
+                                    <td className="py-1.5 px-2">
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                          vr.voType === 'VOB'
+                                            ? 'bg-amber-100 text-amber-900'
+                                            : 'bg-slate-100 text-slate-700'
+                                        }`}
+                                      >
+                                        {vr.voType}
+                                      </span>
+                                    </td>
+                                    <td className="py-1.5 px-2 font-bold text-[#1E3A8A]">{vr.diaLabel}</td>
+                                    <td className="py-1.5 px-2 text-right">{vr.lengthMm.toLocaleString()}</td>
+                                    <td className="py-1.5 px-2 text-right">{vr.qty}</td>
+                                    <td className="py-1.5 px-2 font-sans text-[11px]">
+                                      <strong>{vr.supplyTarget}</strong> →{' '}
+                                      {vr.supplyTarget === 'PP'
+                                        ? 'Manual-Accesary'
+                                        : vr.supplyTarget === 'H'
+                                        ? 'Housing'
+                                        : 'Assembly'}
+                                    </td>
+                                    <td className="py-1.5 px-2 text-right">{vr.unitSec.toFixed(2)}</td>
+                                    <td className="py-1.5 px-2 text-right font-semibold text-emerald-700">
+                                      {vr.totalSec.toFixed(2)}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+                      {cotV2Summary.hasCotV2Rows && (
+                      <>
                       {cotV2Summary.branchStats.length > 0 && (
                         <div className="rounded-lg border border-indigo-200 bg-indigo-50/50 px-3.5 py-2.5 text-xs">
                           <p className="font-bold text-indigo-950 mb-1.5">
@@ -2643,6 +2726,8 @@ export function InputWizardModal({
                           </tr>
                         </tfoot>
                       </table>
+                      </>
+                      )}
                     </div>
                   ) : (
                     <table className="w-full text-left text-xs border-collapse">

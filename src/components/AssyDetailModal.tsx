@@ -6,8 +6,10 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Database,
   Download,
   Edit3,
+  Eye,
   FileSpreadsheet,
   FileText,
   Languages,
@@ -43,10 +45,12 @@ import {
   ProcessId,
   ResultVariant,
   StdDatabase,
+  SubStepResult,
   UiLang,
 } from '../types/umh';
 import { exportUmhExcel } from '../utils/excelExporter';
 import { exportSingleAssyPdf, PdfLayoutMode } from '../utils/pdfExporter';
+import { extractSubStepSourceData } from '../utils/substepSourceExtractor';
 import {
   translateBasis,
   translateProcessName,
@@ -55,6 +59,7 @@ import {
   translateSummaryNote,
   UI_LANG_OPTIONS,
 } from '../utils/umhTranslator';
+import { SubStepSourceModal } from './SubStepSourceModal';
 
 interface AssyDetailModalProps {
   record: AssyRecord;
@@ -242,11 +247,32 @@ export function AssyDetailModal({
     error: string | null;
   } | null>(null);
 
+  // Floating Source Data Inspector modal state (per-process or per-substep)
+  const [sourceInspectTarget, setSourceInspectTarget] = useState<{
+    processId: ProcessId;
+    processName: string;
+    subStep: SubStepResult | null;
+  } | null>(null);
+
+  const sourceInspectBundle = useMemo(() => {
+    if (!sourceInspectTarget) return null;
+    return extractSubStepSourceData({
+      record: workingRecord,
+      processId: sourceInspectTarget.processId,
+      processName: sourceInspectTarget.processName,
+      subStep: sourceInspectTarget.subStep,
+      variant: activeVariant,
+      stdDb,
+      feederList,
+    });
+  }, [sourceInspectTarget, workingRecord, activeVariant, stdDb, feederList]);
+
   useEffect(() => {
     setWorkingRecord(record);
     setActiveMode(record.params.allowanceMode);
     setHasPendingChanges(false);
     setActiveNav('overview');
+    setSourceInspectTarget(null);
   }, [record]);
 
   const difficultyMatrix = stdDb.difficultyMatrix;
@@ -1228,6 +1254,21 @@ export function AssyDetailModal({
                         <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             type="button"
+                            onClick={() =>
+                              setSourceInspectTarget({
+                                processId: proc.processId,
+                                processName: proc.processName,
+                                subStep: null,
+                              })
+                            }
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-blue-200 bg-blue-50 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer transition-colors"
+                            title="Lihat data sumber (PPCS / Part List / COT / VO) untuk proses ini"
+                          >
+                            <Database className="w-3.5 h-3.5" />
+                            <span>Lihat Data</span>
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => setActiveNav('overview')}
                             className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                           >
@@ -1321,6 +1362,9 @@ export function AssyDetailModal({
                                 <th className="bg-[#064E3B] py-3 px-3 text-right">
                                   {L.colAllowHour}
                                 </th>
+                                <th className="bg-slate-900 py-3 px-3 text-center whitespace-nowrap">
+                                  Data
+                                </th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-200/70 text-xs">
@@ -1377,6 +1421,23 @@ export function AssyDetailModal({
                                         (+{(subDiff / 3600).toFixed(6)}h)
                                       </div>
                                     </td>
+                                    <td className="py-2.5 px-2.5 text-center whitespace-nowrap">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setSourceInspectTarget({
+                                            processId: proc.processId,
+                                            processName: proc.processName,
+                                            subStep: sub,
+                                          })
+                                        }
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-blue-200 bg-blue-50/70 hover:bg-blue-100 text-[11px] font-semibold text-blue-700 transition-colors cursor-pointer"
+                                        title="Lihat data sumber perhitungan substep ini"
+                                      >
+                                        <Eye className="w-3 h-3" />
+                                        <span>Lihat</span>
+                                      </button>
+                                    </td>
                                   </tr>
                                 );
                               })}
@@ -1426,6 +1487,7 @@ export function AssyDetailModal({
                                     L.hrUnit
                                   )}
                                 </td>
+                                <td className="py-3 px-2.5 bg-slate-100" />
                               </tr>
                             </tfoot>
                           </table>
@@ -2123,6 +2185,14 @@ export function AssyDetailModal({
             </div>
           </div>
         </div>
+      )}
+
+      {sourceInspectBundle && (
+        <SubStepSourceModal
+          bundle={sourceInspectBundle}
+          uiLang={uiLang}
+          onClose={() => setSourceInspectTarget(null)}
+        />
       )}
     </div>
   );

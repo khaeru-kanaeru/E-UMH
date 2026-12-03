@@ -507,6 +507,11 @@ export function StdBulkEditModal({
                                       %
                                     </span>
                                   )}
+                                  {selectedMatrix === 'voMatrix' && ci === 8 && (
+                                    <span className="text-xs font-mono-num font-semibold text-slate-500">
+                                      ×
+                                    </span>
+                                  )}
                                 </div>
                               </td>
                             );

@@ -1797,7 +1797,7 @@ function detectCotV2Header(grid: unknown[][]): DetectedCotV2Header | null {
       } else if (qty < 0 && (h === 'QTY' || h === 'QUANTITY' || h === 'JUMLAH' || h === 'JML')) qty = c;
       else if (unit < 0 && (h === 'UNIT' || h === 'UOM')) unit = c;
       else if (proses < 0 && (h === 'PROSES' || h === 'PROCESS')) proses = c;
-      else if (supply < 0 && (h === 'SUPPLY' || h.startsWith('SUPPLY '))) supply = c;
+      else if (supply < 0 && (h === 'SUPPLY' || h.startsWith('SUPPLY') || h === 'SUPP')) supply = c;
       else if (type < 0 && h === 'TYPE') type = c;
     }
 

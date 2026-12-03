@@ -1,4 +1,5 @@
 import { DEFAULT_COT_MATRIX, DEFAULT_DIFFICULTY_MATRIX } from './cotMasterV2';
+import { DEFAULT_VO_MATRIX } from './voMaster';
 import {
   AutoCutItem,
   FeederItem,
@@ -175,6 +176,7 @@ export const DEFAULT_STD_DATABASE: StdDatabase = {
     [180, 240, 780, 1560],
   ],
   cotMatrix: structuredClone(DEFAULT_COT_MATRIX),
+  voMatrix: structuredClone(DEFAULT_VO_MATRIX),
   difficultyMatrix: structuredClone(DEFAULT_DIFFICULTY_MATRIX),
   params: [
     {
@@ -229,6 +231,9 @@ export const DEFAULT_STD_DATABASE: StdDatabase = {
     { id: 'ma_mrk_a1', sheet: 'Manual-Accesary', stage: 'After', name: 'Marker: Bundle wires (per CCT)', basis: 'sec/lot', val: 18 },
     { id: 'ma_mrk_a2', sheet: 'Manual-Accesary', stage: 'After', name: 'Marker: Sign WOS (per CCT)', basis: 'sec/lot', val: 5 },
     { id: 'ma_mrk_a3', sheet: 'Manual-Accesary', stage: 'After', name: 'Marker: Hang wires (per CCT)', basis: 'sec/lot', val: 2 },
+    { id: 'ma_mrk_hg_b', sheet: 'Manual-Accesary', stage: 'Heatgun Marker', name: 'Heatgun Marker: Before — Take wires, untie & prepare heatgun (per CCT)', basis: 'sec/lot', val: 17.5 },
+    { id: 'ma_mrk_hg', sheet: 'Manual-Accesary', stage: 'Heatgun Marker', name: 'Heatgun Marker: Main — Heating marker tube terpasang (tanpa step pasang)', basis: 'sec/unit(pcs)', val: 5 },
+    { id: 'ma_mrk_hg_a', sheet: 'Manual-Accesary', stage: 'Heatgun Marker', name: 'Heatgun Marker: After — Bundle, sign WOS & hang wires (per CCT)', basis: 'sec/lot', val: 25 },
     { id: 'ma_hst_b1', sheet: 'Manual-Accesary', stage: 'Before', name: 'Heat Shrink: Bring wires & check WOS', basis: 'sec/lot', val: 5 },
     { id: 'ma_hst_b2', sheet: 'Manual-Accesary', stage: 'Before', name: 'Heat Shrink: Bring tube box (per type)', basis: 'sec/lot', val: 5 },
     { id: 'ma_hst_m1', sheet: 'Manual-Accesary', stage: 'Main', name: 'Heat Shrink: Expose wire tips', basis: 'sec/lot', val: 4 },
@@ -492,13 +497,27 @@ export function upgradeAssemblyStdParams(params: StdDatabase['params']): StdData
 
   // 4. Pastikan tidak ada parameter default non-Assembly yang hilang
   const mergedIds = new Set(merged.map((p) => p.id));
+  const heatgunAnchorOrder = ['ma_mrk_a3', 'ma_mrk_hg_b', 'ma_mrk_hg'];
   for (const dp of DEFAULT_STD_DATABASE.params) {
     if (dp.sheet !== 'Assembly' && !mergedIds.has(dp.id)) {
       if (dp.id === SYS_DEFAULT_LOT_PARAM_ID) {
         merged.unshift(structuredClone(dp));
+      } else if (dp.id === 'ma_mrk_hg_b' || dp.id === 'ma_mrk_hg' || dp.id === 'ma_mrk_hg_a') {
+        let insertAfterIdx = -1;
+        for (const anchorId of heatgunAnchorOrder) {
+          if (anchorId === dp.id) break;
+          const idx = merged.findIndex((p) => p.id === anchorId);
+          if (idx >= 0) insertAfterIdx = idx;
+        }
+        if (insertAfterIdx >= 0) {
+          merged.splice(insertAfterIdx + 1, 0, structuredClone(dp));
+        } else {
+          merged.push(structuredClone(dp));
+        }
       } else {
         merged.push(structuredClone(dp));
       }
+      mergedIds.add(dp.id);
     }
   }
 

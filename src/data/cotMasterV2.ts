@@ -1,4 +1,5 @@
 import { AssemblyCotItem, PartListItem } from '../types/umh';
+import { isVoTubeItem } from './voMaster';
 
 export type CotDiaCode =
   | 'D7'
@@ -570,7 +571,9 @@ export function calculateCotTapingV2Summary(
   cotMatrix?: number[][],
   options?: CotCalcOptions
 ): CotTapingV2Summary {
-  const cotItems = assemblyCotList.filter((item) => item.type === 'C');
+  const cotItems = assemblyCotList.filter(
+    (item) => item.type === 'C' && !isVoTubeItem(item, partList)
+  );
   const hasCotV2Rows = cotItems.length > 0;
 
   if (!hasCotV2Rows) {

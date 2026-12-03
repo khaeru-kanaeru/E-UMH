@@ -2,6 +2,7 @@ import {
   calculateCotTapingV2Summary,
   resolveDifficultyPercentage,
 } from '../data/cotMasterV2';
+import { calculateVoSummary } from '../data/voMaster';
 import {
   PROCESS_DIFF_MAP,
   PROCESS_META,
@@ -285,6 +286,7 @@ function executeVariant(
       .reduce((a, b) => a + b.qty, 0) - sleeveQtyShared
   );
   const insertTerminalPairsShared = housingTermsShared / 2;
+  const voSummary = calculateVoSummary(dwg, pl, stdDb.voMatrix);
 
   const circuitAllocs: CircuitAlloc[] = ppcs.map((r) => {
     const sz = parseWireSize(r.sizeRaw);
@@ -624,7 +626,16 @@ function executeVariant(
         const voPpcs =
           ppcs.filter((r) => isVoxVob(r.tubeR)).length +
           ppcs.filter((r) => isVoxVob(r.tubeF)).length;
-        const voQty = Math.max(voPl, voPpcs);
+        const legacyVoQty = Math.max(voPl, voPpcs);
+
+        const rateHeatgunBefore = getP('ma_mrk_hg_b', 17.5);
+        const rateHeatgunMarker = getP('ma_mrk_hg', 5);
+        const rateHeatgunAfter = getP('ma_mrk_hg_a', 25);
+        const voPp = voSummary.pp;
+        const voPpLabel =
+          voPp.totalPieces > 0
+            ? `Pemasangan VO Vinyl Tube (COT · Supply: PP — VOB: ${voPp.vobPieces}, VOX: ${voPp.voxPieces})`
+            : 'Pemasangan VO Vinyl Tube (COT · Supply: PP)';
 
         const subSteps: RawSubStep[] = [
           mkSub('Wire Seal', 'Before: Take wires & check WOS', 'sec/lot -> sec/unit(pcs)', sealQty, getP('ma_seal_b1'), (sealQty * getP('ma_seal_b1')) / lot),
@@ -634,16 +645,50 @@ function executeVariant(
           mkSub('Wire Seal', 'After: Sign WOS & hang wires', 'sec/lot -> sec/unit(pcs)', sealQty, getP('ma_seal_a1') + getP('ma_seal_a2'), (sealQty * (getP('ma_seal_a1') + getP('ma_seal_a2'))) / lot),
           mkSub('Marker', 'Before + Main: Remove, expose & insert (per pcs)', 'sec/lot -> sec/unit(pcs)', markerTotal, getP('ma_mrk_b1') + getP('ma_mrk_m1') + getP('ma_mrk_m2'), (markerTotal * (getP('ma_mrk_b1') + getP('ma_mrk_m1') + getP('ma_mrk_m2'))) / lot),
           mkSub('Marker', 'After: Bundle, sign WOS & hang (per CCT)', 'sec/lot -> sec/unit(pcs)', markerCcts, getP('ma_mrk_a1') + getP('ma_mrk_a2') + getP('ma_mrk_a3'), (markerCcts * (getP('ma_mrk_a1') + getP('ma_mrk_a2') + getP('ma_mrk_a3'))) / lot),
+          mkSub('Heatgun Marker', 'Before: Ambil kabel, buka ikatan & siapkan heatgun (per CCT)', 'sec/lot -> sec/unit(pcs)', markerCcts, rateHeatgunBefore, (markerCcts * rateHeatgunBefore) / lot),
+          mkSub('Heatgun Marker', 'Main: Heating marker tube terpasang (tanpa step pasang)', 'sec/unit(pcs)', markerTotal, rateHeatgunMarker, markerTotal * rateHeatgunMarker),
+          mkSub('Heatgun Marker', 'After: Ikat kabel, tanda tangan WOS & gantung (per CCT)', 'sec/lot -> sec/unit(pcs)', markerCcts, rateHeatgunAfter, (markerCcts * rateHeatgunAfter) / lot),
           mkSub('Heat Shrink', 'Before: Bring wires & tube box', 'sec/lot -> sec/unit(pcs)', hsD9, getP('ma_hst_b1'), (hsD9 * getP('ma_hst_b1') + tubeTypes * getP('ma_hst_b2')) / lot),
           mkSub('Heat Shrink', 'Main + After: Expose, insert (2x shield), bundle & hang', 'sec/lot -> sec/unit(pcs)', hsL10, getP('ma_hst_m2') + getP('ma_hst_a2'), (hsD9 * (getP('ma_hst_m1') + getP('ma_hst_a1') + getP('ma_hst_a3')) + hsL10 * (getP('ma_hst_m2') + getP('ma_hst_a2'))) / lot),
           mkSub('Sleeve', 'Before + Main + After: Insert & bundle sleeves', 'sec/lot -> sec/unit(pcs)', sleeveQty, 37, (sleeveQty * (getP('ma_slv_b1') + getP('ma_slv_b3') + getP('ma_slv_m1') + getP('ma_slv_m2') + getP('ma_slv_a1') + getP('ma_slv_a2') + getP('ma_slv_a3')) + sleeveTypes * getP('ma_slv_b2')) / lot),
-          mkSub('Vinyl Tube', 'Before + Main + After: VOX / VOB tubes', 'sec/lot -> sec/unit(pcs)', voQty, 44, (voQty * (getP('ma_vo_b1') + getP('ma_vo_m1') + getP('ma_vo_m2') + getP('ma_vo_a1') + getP('ma_vo_a2') + getP('ma_vo_a3'))) / lot),
+          ...(voSummary.hasVoRows
+            ? [
+                mkSub(
+                  'Vinyl Tube (VO)',
+                  voPpLabel,
+                  'sec/unit(pcs)',
+                  voPp.totalPieces,
+                  voPp.avgRateSec,
+                  voPp.totalSec
+                ),
+              ]
+            : [
+                mkSub(
+                  'Vinyl Tube',
+                  'Before + Main + After: VOX / VOB tubes',
+                  'sec/lot -> sec/unit(pcs)',
+                  legacyVoQty,
+                  44,
+                  (legacyVoQty *
+                    (getP('ma_vo_b1') +
+                      getP('ma_vo_m1') +
+                      getP('ma_vo_m2') +
+                      getP('ma_vo_a1') +
+                      getP('ma_vo_a2') +
+                      getP('ma_vo_a3'))) /
+                    lot
+                ),
+              ]),
         ];
 
         const baseSec = subSteps.reduce((s, x) => s + x.baseSec, 0);
+        const voPpNote =
+          voPp.totalPieces > 0
+            ? ` | VO(PP): ${voPp.totalPieces}pcs (VOB:${voPp.vobPieces}, VOX:${voPp.voxPieces})`
+            : '';
         return {
           active: baseSec > 0,
-          summaryNote: `Seal Manual: ${sealQty.toFixed(2)} (${sealTypes} box) | Mrk: ${markerTotal}pcs | HS: ${hsD9}/${hsL10} | Slv: ${sleeveQty}`,
+          summaryNote: `Seal Manual: ${sealQty.toFixed(2)} (${sealTypes} box) | Mrk: ${markerTotal}pcs (Heatgun: ${markerTotal}) | HS: ${hsD9}/${hsL10} | Slv: ${sleeveQty}${voPpNote}`,
           subSteps,
           baseSec,
         };
@@ -930,11 +975,18 @@ function executeVariant(
         const hsAfter =
           ((housingCcts * getP('hs_a1') + getP('hs_a2') + getP('hs_a3')) * getP('hs_a_pq')) / lot;
 
+        const voH = voSummary.h;
+        const voHLabel =
+          voH.totalPieces > 0
+            ? `Pemasangan VO Vinyl Tube di Housing (COT · Supply: H — VOB: ${voH.vobPieces}, VOX: ${voH.voxPieces})`
+            : 'Pemasangan VO Vinyl Tube di Housing (COT · Supply: H)';
+
         const subSteps: RawSubStep[] = [
           mkSub('Pre-Housing', 'Pattern A (non-joint) & Pattern B (joint)', 'sec/lot -> sec/unit(pcs)', ppcsCount, 15.45, hsBefore),
           mkSub('Main Housing', 'Prepare connector (Routing ID 20)', 'sec/unit(pcs)', connQty, getP('hs_m1'), getP('hs_m1') * connQty),
           mkSub('Main Housing', 'Prepare wire (All non-ring/joint CCT)', 'sec/unit(pcs)', housingCcts, getP('hs_m2'), getP('hs_m2') * housingCcts),
           mkSub('Main Housing', 'Insert terminal into connector (per pair)', 'sec/unit(pcs)', housingInsertPairs, hsInsertRate, hsInsertRate * housingInsertPairs),
+          mkSub('Vinyl Tube (VO)', voHLabel, 'sec/unit(pcs)', voH.totalPieces, voH.avgRateSec, voH.totalSec),
           mkSub('Post-Housing', 'Making, organizing & tidying wire bundles', 'sec/lot -> sec/unit(pcs)', housingCcts, 3.16, hsAfter),
         ];
 
@@ -943,9 +995,13 @@ function executeVariant(
           housingInsertRatioPct < 100
             ? ` | Insert: ${housingInsertRatioPct}% Housing / ${100 - housingInsertRatioPct}% Asm`
             : '';
+        const voHNote =
+          voH.totalPieces > 0
+            ? ` | VO(H): ${voH.totalPieces}pcs (VOB:${voH.vobPieces}, VOX:${voH.voxPieces})`
+            : '';
         return {
           active: baseSec > 0,
-          summaryNote: `PQ=1 | Non-J: ${nonJointCct}, J: ${jointCctsAll.length} | Conn: ${connQty} | Term: ${housingTerms}${ratioNote}`,
+          summaryNote: `PQ=1 | Non-J: ${nonJointCct}, J: ${jointCctsAll.length} | Conn: ${connQty} | Term: ${housingTerms}${ratioNote}${voHNote}`,
           subSteps,
           baseSec,
         };
@@ -1028,6 +1084,12 @@ function executeVariant(
             ? `Pemasangan Selang COT Slit (COT-B: ${cotBQty} pcs, H-COT: ${hCotQty} pcs)`
             : 'Pemasangan Selang COT Slit (COT-B & H-COT)';
 
+        const voA = voSummary.a;
+        const voALabel =
+          voA.totalPieces > 0
+            ? `Pemasangan VO Vinyl Tube di Assembling (COT · Supply: A — VOB: ${voA.vobPieces}, VOX: ${voA.voxPieces})`
+            : 'Pemasangan VO Vinyl Tube di Assembling (COT · Supply: A)';
+
         const subSteps: RawSubStep[] = [
           mkSub('Persiapan', 'Scan Barcode Awal', 'sec/unit(pcs)', 1, rateScanStart, 1 * rateScanStart),
           mkSub('Persiapan', 'Wire Transport (bawa gulungan ke jig)', 'sec/unit(pcs)', 1, rateWireTransport, 1 * rateWireTransport),
@@ -1035,6 +1097,7 @@ function executeVariant(
           mkSub('Setting Wire', `Setting Wires on Board (Weighted COT mm × ${rateSetPerMm.toFixed(2)} × DF ${cctDensityFactor.toFixed(3)})`, 'sec/unit(pcs)', totalCotLengthMm, settingWireRate, settingWireSec),
           mkSub('Master_COT_V2', 'Taping Pre-COT (Full/Half 25mm/Spot 150mm + 3.5s, per DIA)', 'sec/unit(pcs)', totalCotQty, avgPreRate, cotV2.totalPreSec),
           mkSub('Pemasangan COT', cotInsertLabel, 'sec/unit(pcs)', totalCotQty, avgCotInsertRate, totalCotInsertSec),
+          mkSub('Vinyl Tube (VO)', voALabel, 'sec/unit(pcs)', voA.totalPieces, voA.avgRateSec, voA.totalSec),
           mkSub('Master_COT_V2', 'Taping Post-COT (Full/Half 25mm/Spot 150mm + 3.5s, per DIA)', 'sec/unit(pcs)', totalCotQty, avgPostRate, cotV2.totalPostSec),
           mkSub('Master_COT_V2', 'Taping Point / Ujung COT (Tube No: angka)', 'sec/unit(pcs)', totalPointCount, avgPointRate, cotV2.totalPointSec),
           mkSub('Master_COT_V2', 'Taping Branch / Cabang COT (Tube No: huruf, 2× Point)', 'sec/unit(pcs)', totalBranchCount, avgBranchRate, cotV2.totalBranchSec),
@@ -1062,10 +1125,14 @@ function executeVariant(
           asmInsertShare > 0
             ? ` | Insert Asm: ${Math.round(asmInsertShare * 100)}% (${asmInsertPairs.toFixed(1)} pair)`
             : '';
+        const voANote =
+          voA.totalPieces > 0
+            ? ` | VO(A): ${voA.totalPieces}pcs (${voA.totalSec.toFixed(1)}s)`
+            : '';
         const summaryNote =
           `COT: ${totalCotLengthMm.toFixed(0)} mm (${totalCotQty} pcs: B=${cotBQty}, H=${hCotQty}) | ` +
           `Point: ${totalPointCount} (${cotV2.totalPointSec.toFixed(1)}s) · Branch: ${totalBranchCount} (${cotV2.totalBranchSec.toFixed(1)}s)${branchNote} | ` +
-          `Pre+Post: ${(cotV2.totalPreSec + cotV2.totalPostSec).toFixed(1)}s + Pasang: ${totalCotInsertSec.toFixed(1)}s${insertAsmNote} | ` +
+          `Pre+Post: ${(cotV2.totalPreSec + cotV2.totalPostSec).toFixed(1)}s + Pasang: ${totalCotInsertSec.toFixed(1)}s${voANote}${insertAsmNote} | ` +
           `Meas: ${measuringQty}`;
 
         return {

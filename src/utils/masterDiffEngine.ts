@@ -4,6 +4,10 @@ import {
   DIFFICULTY_ROW_LABELS,
 } from '../data/cotMasterV2';
 import {
+  STD_VO_COL_LABELS,
+  STD_VO_ROW_LABELS,
+} from '../data/voMaster';
+import {
   AssyRecord,
   AutoCutItem,
   FeederItem,
@@ -27,6 +31,7 @@ export type MatrixKey =
   | 'saMatrix'
   | 'mcMatrix'
   | 'cotMatrix'
+  | 'voMatrix'
   | 'difficultyMatrix';
 
 export const STD_COL_LABELS_7 = [
@@ -132,6 +137,18 @@ export const MATRIX_CONFIGS: MatrixConfigDef[] = [
     unitLabel: 'Master_COT_V2',
     rowLabels: STD_COT_ROW_LABELS,
     colLabels: STD_COT_COL_LABELS,
+  },
+  {
+    key: 'voMatrix',
+    name: 'Matriks VO (Vinyl Tube VOB/VOX)',
+    shortName: 'VO (Vinyl Tube)',
+    sheetName: 'Matriks VO',
+    title: 'Matriks Berjenjang Pemasangan VO (Vinyl Tube Non-Slit: DIA × Panjang mm & Faktor VOB)',
+    rowHeaderLabel: 'DIA VO',
+    colSuffix: '',
+    unitLabel: 'Detik / pcs (VOX) · Faktor VOB (×)',
+    rowLabels: STD_VO_ROW_LABELS,
+    colLabels: STD_VO_COL_LABELS,
   },
   {
     key: 'difficultyMatrix',

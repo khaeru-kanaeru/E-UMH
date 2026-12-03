@@ -23,6 +23,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { upgradeLegacyCotMatrix, upgradeDifficultyMatrix } from '../data/cotMasterV2';
+import { upgradeVoMatrix } from '../data/voMaster';
 import { PROCESS_META, upgradeAssemblyStdParams } from '../data/defaultStdDb';
 import { calculateUmh, getAllowSecForMode } from '../engine/umhCalculator';
 import { OperationType, db, getLegacyDefaultDb, handleFirestoreError } from '../firebase';
@@ -639,6 +640,11 @@ export async function initializeCloudWorkspace(
             mapToMatrix(legacyData.cotMatrixMap as Record<string, number[]> | undefined, localState.stdDb.cotMatrix)
           )
         : localState.stdDb.cotMatrix;
+      const seedVo = legacyData
+        ? upgradeVoMatrix(
+            mapToMatrix(legacyData.voMatrixMap as Record<string, number[]> | undefined, localState.stdDb.voMatrix)
+          )
+        : localState.stdDb.voMatrix;
       const seedDiff = legacyData
         ? upgradeDifficultyMatrix(
             mapToMatrix(
@@ -666,6 +672,7 @@ export async function initializeCloudWorkspace(
         saMatrixMap: matrixToMap(seedSa),
         mcMatrixMap: matrixToMap(seedMc),
         cotMatrixMap: matrixToMap(seedCot),
+        voMatrixMap: matrixToMap(seedVo),
         difficultyMatrixMap: matrixToMap(seedDiff),
         autoCutList: cleanForFirestore(seedAutoCut.slice(0, 2000)),
         feederList: cleanForFirestore(seedFeeder.slice(0, 2000)),
@@ -869,6 +876,7 @@ export function subscribeMasterConfig(
           saMatrix: mapToMatrix(d.saMatrixMap, fallbackStd.saMatrix),
           mcMatrix: mapToMatrix(d.mcMatrixMap, fallbackStd.mcMatrix),
           cotMatrix: upgradeLegacyCotMatrix(mapToMatrix(d.cotMatrixMap, fallbackStd.cotMatrix)),
+          voMatrix: upgradeVoMatrix(mapToMatrix(d.voMatrixMap, fallbackStd.voMatrix)),
           difficultyMatrix: upgradeDifficultyMatrix(
             mapToMatrix(d.difficultyMatrixMap, fallbackStd.difficultyMatrix)
           ),
@@ -911,6 +919,7 @@ export function saveMasterConfigToCloud(
     saMatrixMap: matrixToMap(stdDb.saMatrix),
     mcMatrixMap: matrixToMap(stdDb.mcMatrix),
     cotMatrixMap: matrixToMap(stdDb.cotMatrix),
+    voMatrixMap: matrixToMap(stdDb.voMatrix),
     difficultyMatrixMap: matrixToMap(stdDb.difficultyMatrix),
     autoCutList: cleanForFirestore(autoCutList.slice(0, 2000)),
     feederList: cleanForFirestore(feederList.slice(0, 2000)),
