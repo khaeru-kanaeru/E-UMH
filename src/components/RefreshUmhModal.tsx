@@ -98,7 +98,6 @@ export function RefreshUmhModal({
 
   // Preview state
   const [completedEntry, setCompletedEntry] = useState<RefreshHistoryEntry | null>(null);
-  const [expandedAssyIds, setExpandedAssyIds] = useState<Set<string>>(new Set());
 
   const filteredRecords = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -130,15 +129,6 @@ export function RefreshUmhModal({
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
-      return next;
-    });
-  };
-
-  const toggleAssyExpand = (assyId: string) => {
-    setExpandedAssyIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(assyId)) next.delete(assyId);
-      else next.add(assyId);
       return next;
     });
   };
@@ -222,7 +212,6 @@ export function RefreshUmhModal({
     onCompleteRefresh(updatedMap, historyEntry);
 
     setCompletedEntry(historyEntry);
-    setExpandedAssyIds(new Set(diffs.map((d) => d.assyId)));
     setStage('preview');
   };
 
@@ -298,7 +287,7 @@ export function RefreshUmhModal({
       <div
         className={`glass-modal w-full ${
           stage === 'preview'
-            ? 'max-w-6xl max-h-[90vh]'
+            ? 'w-[96vw] max-w-7xl h-[90vh]'
             : stage === 'select'
             ? 'max-w-4xl max-h-[88vh]'
             : 'max-w-xl'
@@ -699,12 +688,10 @@ export function RefreshUmhModal({
               </div>
             </div>
 
-            <div className="flex-1 overflow-auto p-6 bg-[#f8fafc]">
+            <div className="flex-1 min-h-0 flex overflow-hidden">
               <RefreshDiffViewer
                 diffs={completedEntry.affectedDiffs}
                 processedCount={completedEntry.totalSelectedCount}
-                expandedAssyIds={expandedAssyIds}
-                onToggleAssy={toggleAssyExpand}
               />
             </div>
 

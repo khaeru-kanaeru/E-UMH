@@ -12,6 +12,7 @@ import {
   Eye,
   FileSpreadsheet,
   FileText,
+  History,
   Languages,
   Layers,
   LayoutDashboard,
@@ -30,6 +31,7 @@ import {
 import {
   buildExportRecordForMode,
   calculateUmh,
+  extractAutoCutCandidateTerminals,
   getAllowSecForMode,
   getAllowanceModeLabel,
   getEffectiveLot,
@@ -43,9 +45,11 @@ import {
   AutoCutItem,
   FeederItem,
   ProcessId,
+  RefreshHistoryEntry,
   ResultVariant,
   StdDatabase,
   SubStepResult,
+  TerminalRatios,
   UiLang,
 } from '../types/umh';
 import { exportUmhExcel } from '../utils/excelExporter';
@@ -59,6 +63,10 @@ import {
   translateSummaryNote,
   UI_LANG_OPTIONS,
 } from '../utils/umhTranslator';
+import {
+  AssyRefreshEventItem,
+  AssyRefreshHistoryModal,
+} from './AssyRefreshHistoryModal';
 import { SubStepSourceModal } from './SubStepSourceModal';
 
 interface AssyDetailModalProps {
@@ -68,6 +76,7 @@ interface AssyDetailModalProps {
   stdDb: StdDatabase;
   autoCutList: AutoCutItem[];
   feederList: FeederItem[];
+  refreshHistory?: RefreshHistoryEntry[];
   currentUserName?: string;
   onSaveRecord?: (finalRecord: AssyRecord) => Promise<void> | void;
   onClose: () => void;
@@ -78,6 +87,7 @@ interface AssyDetailModalProps {
     lang: UiLang,
     layout: PdfLayoutMode
   ) => void;
+  onPrintRefreshHistoryPdf?: (entry: RefreshHistoryEntry) => void;
 }
 
 const MODAL_LABELS: Record<
@@ -208,11 +218,13 @@ export function AssyDetailModal({
   stdDb,
   autoCutList,
   feederList,
+  refreshHistory = [],
   currentUserName,
   onSaveRecord,
   onClose,
   onEdit,
   onPrintPdf,
+  onPrintRefreshHistoryPdf,
 }: AssyDetailModalProps) {
   const [workingRecord, setWorkingRecord] = useState<AssyRecord>(record);
   const [hasPendingChanges, setHasPendingChanges] = useState<boolean>(false);
@@ -234,6 +246,15 @@ export function AssyDetailModal({
   );
   const [draftDifficulty, setDraftDifficulty] = useState<number>(
     record.params.difficultyRating ?? 0
+  );
+  const [draftHousingInsertPct, setDraftHousingInsertPct] = useState<number>(
+    typeof record.params.housingInsertRatioPct === 'number' &&
+      Number.isFinite(record.params.housingInsertRatioPct)
+      ? Math.max(0, Math.min(100, record.params.housingInsertRatioPct))
+      : 100
+  );
+  const [draftTerminalRatios, setDraftTerminalRatios] = useState<TerminalRatios>(
+    () => ({ ...(record.terminalRatios || {}) })
   );
   const [hoverStar, setHoverStar] = useState<number | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
@@ -267,12 +288,36 @@ export function AssyDetailModal({
     });
   }, [sourceInspectTarget, workingRecord, activeVariant, stdDb, feederList]);
 
+  const [assyRefreshHistoryOpen, setAssyRefreshHistoryOpen] = useState<boolean>(false);
+
+  const assyRefreshEvents = useMemo<AssyRefreshEventItem[]>(() => {
+    const targetId = workingRecord.id;
+    const targetNo = (workingRecord.params.assyNo || '').trim().toUpperCase();
+    const list: AssyRefreshEventItem[] = [];
+    for (const entry of refreshHistory) {
+      const matched = entry.affectedDiffs.find(
+        (d) =>
+          d.assyId === targetId ||
+          (targetNo !== '' && d.assyNo.trim().toUpperCase() === targetNo)
+      );
+      if (matched) {
+        list.push({ entry, diff: matched });
+      }
+    }
+    list.sort(
+      (a, b) =>
+        new Date(b.entry.refreshedAt).getTime() - new Date(a.entry.refreshedAt).getTime()
+    );
+    return list;
+  }, [refreshHistory, workingRecord.id, workingRecord.params.assyNo]);
+
   useEffect(() => {
     setWorkingRecord(record);
     setActiveMode(record.params.allowanceMode);
     setHasPendingChanges(false);
     setActiveNav('overview');
     setSourceInspectTarget(null);
+    setAssyRefreshHistoryOpen(false);
   }, [record]);
 
   const difficultyMatrix = stdDb.difficultyMatrix;
@@ -328,6 +373,11 @@ export function AssyDetailModal({
     }
   };
 
+  const acCandidateTerminals = useMemo(
+    () => extractAutoCutCandidateTerminals(workingRecord.ppcsList || []),
+    [workingRecord.ppcsList]
+  );
+
   const openConfigModal = () => {
     setDraftMode(params.allowanceMode);
     setDraftPfdStr(
@@ -336,17 +386,31 @@ export function AssyDetailModal({
         : ''
     );
     setDraftDifficulty(params.difficultyRating ?? 0);
+    setDraftHousingInsertPct(
+      typeof params.housingInsertRatioPct === 'number' &&
+        Number.isFinite(params.housingInsertRatioPct)
+        ? Math.max(0, Math.min(100, params.housingInsertRatioPct))
+        : 100
+    );
+    const nextRatios: TerminalRatios = { ...(workingRecord.terminalRatios || {}) };
+    acCandidateTerminals.forEach((cand) => {
+      if (!(cand.partNo in nextRatios)) {
+        nextRatios[cand.partNo] = 100;
+      }
+    });
+    setDraftTerminalRatios(nextRatios);
     setHoverStar(null);
     setConfigError(null);
     setConfigModalOpen(true);
   };
 
-  // Live preview calculation inside the Allowance & Difficulty sub-modal
+  // Live preview calculation inside the Allowance, Difficulty & Ratio sub-modal
   const configLivePreview = useMemo(() => {
     if (!configModalOpen) return null;
     const pctNum = requiresAllowanceInput(draftMode)
       ? Math.max(0, Number(draftPfdStr) || 0)
       : 0;
+    const safeHousingPct = Math.max(0, Math.min(100, Number(draftHousingInsertPct) || 0));
     const nextPayload: AssyInputPayload = {
       id: workingRecord.id,
       createdAt: workingRecord.createdAt,
@@ -362,12 +426,13 @@ export function AssyDetailModal({
         allowanceMode: draftMode,
         pfdAllowancePct: pctNum,
         difficultyRating: draftDifficulty,
+        housingInsertRatioPct: safeHousingPct,
       },
       assemblyComponents: workingRecord.assemblyComponents,
       partList: workingRecord.partList,
       ppcsList: workingRecord.ppcsList,
       assemblyCotList: workingRecord.assemblyCotList,
-      terminalRatios: workingRecord.terminalRatios,
+      terminalRatios: draftTerminalRatios,
     };
     const calc = calculateUmh(nextPayload, stdDb, autoCutList, feederList);
     const vCalc = activeVariant === 'smv' && calc.smv ? calc.smv : calc;
@@ -392,6 +457,8 @@ export function AssyDetailModal({
     draftMode,
     draftPfdStr,
     draftDifficulty,
+    draftHousingInsertPct,
+    draftTerminalRatios,
     workingRecord,
     stdDb,
     autoCutList,
@@ -618,6 +685,21 @@ export function AssyDetailModal({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setAssyRefreshHistoryOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-blue-50 hover:border-blue-200 hover:text-[#1E3A8A] transition-colors cursor-pointer whitespace-nowrap"
+              title="Lihat riwayat perubahan refresh UMH khusus Assy ini"
+            >
+              <History className="w-3.5 h-3.5 text-[#1E3A8A]" />
+              <span>Riwayat Refresh</span>
+              {assyRefreshEvents.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-md bg-blue-100 text-[#1E3A8A] font-mono-num text-[10px] font-bold">
+                  {assyRefreshEvents.length}
+                </span>
+              )}
+            </button>
+
             <button
               type="button"
               onClick={() => onEdit(workingRecord)}
@@ -1619,27 +1701,28 @@ export function AssyDetailModal({
         </div>
       </div>
 
-      {/* Sub-Modal: Tetapkan Allowance & Tingkat Kesulitan */}
+      {/* Sub-Modal: Tetapkan Allowance, Tingkat Kesulitan & Rasio Terminal */}
       {configModalOpen && (
         <div
-          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-3 sm:p-4"
           onClick={() => setConfigModalOpen(false)}
         >
           <div
-            className="w-full max-w-xl rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+            className="w-full max-w-5xl rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="w-9 h-9 rounded-xl bg-[#1E3A8A] text-white flex items-center justify-center shrink-0">
                   <SlidersHorizontal className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
-                  <h3 className="text-sm font-bold text-slate-900 truncate">
-                    Tetapkan Allowance &amp; Tingkat Kesulitan
+                  <h3 className="text-sm sm:text-base font-bold text-slate-900 truncate">
+                    Tetapkan Allowance, Tingkat Kesulitan &amp; Rasio Terminal
                   </h3>
                   <p className="text-[11px] text-slate-500 font-mono-num truncate">
-                    {params.assyNo} · Allowance dihitung dari Base Cycle + Tingkat Kesulitan
+                    {params.assyNo} · Pengaturan Kesulitan, Allowance, Rasio Insert Terminal &amp;
+                    Rasio Terminal Auto-Cut
                   </p>
                 </div>
               </div>
@@ -1653,221 +1736,414 @@ export function AssyDetailModal({
               </button>
             </div>
 
-            <div className="p-5 space-y-4 overflow-y-auto">
-              {/* 1. Rating Tingkat Kesulitan Manual (0.0 – 5.0 ★, step 0.5) */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-slate-800">
-                    1. Tingkat Kesulitan Manual (0.0–5.0 ★)
-                  </span>
-                  <span
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border font-mono-num text-[11px] font-semibold whitespace-nowrap ${
-                      draftDifficulty > 0
-                        ? 'bg-amber-50 border-amber-200 text-amber-800'
-                        : 'bg-white border-slate-200 text-slate-600'
-                    }`}
-                  >
-                    {draftDifficulty.toFixed(1)} ★ (+{draftDifficultyPct.toFixed(2)}%)
-                  </span>
-                </div>
-
-                <div className="flex items-center justify-between gap-2">
-                  <div
-                    className="inline-flex items-center gap-1"
-                    onMouseLeave={() => setHoverStar(null)}
-                    role="group"
-                    aria-label="Pilih rating bintang kesulitan (kelipatan 0.5)"
-                  >
-                    {[1, 2, 3, 4, 5].map((starNum) => {
-                      const halfVal = starNum - 0.5;
-                      const isFull = previewStar >= starNum;
-                      const isHalf = !isFull && previewStar >= halfVal;
-                      return (
-                        <div key={starNum} className="relative w-7 h-7 shrink-0">
-                          <Star
-                            className={`w-7 h-7 transition-colors ${
-                              isFull
-                                ? 'fill-amber-400 text-amber-500'
-                                : 'fill-slate-100 text-slate-300'
-                            }`}
-                          />
-                          {isHalf && (
-                            <div className="absolute inset-y-0 left-0 w-1/2 overflow-hidden pointer-events-none">
-                              <Star className="w-7 h-7 fill-amber-400 text-amber-500" />
-                            </div>
-                          )}
-                          <button
-                            type="button"
-                            aria-label={`${halfVal.toFixed(1)} Bintang`}
-                            title={`${halfVal.toFixed(1)} ★ (+${resolveDifficultyPercentage(
-                              halfVal,
-                              difficultyMatrix
-                            ).toFixed(2)}%)`}
-                            onMouseEnter={() => setHoverStar(halfVal)}
-                            onClick={() =>
-                              setDraftDifficulty((prev) => (prev === halfVal ? 0 : halfVal))
-                            }
-                            className="absolute inset-y-0 left-0 w-1/2 cursor-pointer focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            aria-label={`${starNum.toFixed(1)} Bintang`}
-                            title={`${starNum.toFixed(1)} ★ (+${resolveDifficultyPercentage(
-                              starNum,
-                              difficultyMatrix
-                            ).toFixed(2)}%)`}
-                            onMouseEnter={() => setHoverStar(starNum)}
-                            onClick={() =>
-                              setDraftDifficulty((prev) => (prev === starNum ? 0 : starNum))
-                            }
-                            className="absolute inset-y-0 right-0 w-1/2 cursor-pointer focus:outline-none"
-                          />
-                        </div>
-                      );
-                    })}
+            {/* Horizontal 2-Column Body */}
+            <div className="p-5 sm:p-6 overflow-y-auto grid grid-cols-1 lg:grid-cols-2 gap-5">
+              {/* LEFT COLUMN: Kesulitan, Allowance, Live Impact Preview */}
+              <div className="space-y-4">
+                {/* 1. Rating Tingkat Kesulitan Manual (0.0 – 5.0 ★, step 0.5) */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-800">
+                      1. Tingkat Kesulitan Manual (0.0–5.0 ★)
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border font-mono-num text-[11px] font-semibold whitespace-nowrap ${
+                        draftDifficulty > 0
+                          ? 'bg-amber-50 border-amber-200 text-amber-800'
+                          : 'bg-white border-slate-200 text-slate-600'
+                      }`}
+                    >
+                      {draftDifficulty.toFixed(1)} ★ (+{draftDifficultyPct.toFixed(2)}%)
+                    </span>
                   </div>
 
-                  {draftDifficulty > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setDraftDifficulty(0)}
-                      className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 underline cursor-pointer whitespace-nowrap"
+                  <div className="flex items-center justify-between gap-2">
+                    <div
+                      className="inline-flex items-center gap-1"
+                      onMouseLeave={() => setHoverStar(null)}
+                      role="group"
+                      aria-label="Pilih rating bintang kesulitan (kelipatan 0.5)"
                     >
-                      Reset 0.0
-                    </button>
+                      {[1, 2, 3, 4, 5].map((starNum) => {
+                        const halfVal = starNum - 0.5;
+                        const isFull = previewStar >= starNum;
+                        const isHalf = !isFull && previewStar >= halfVal;
+                        return (
+                          <div key={starNum} className="relative w-7 h-7 shrink-0">
+                            <Star
+                              className={`w-7 h-7 transition-colors ${
+                                isFull
+                                  ? 'fill-amber-400 text-amber-500'
+                                  : 'fill-slate-100 text-slate-300'
+                              }`}
+                            />
+                            {isHalf && (
+                              <div className="absolute inset-y-0 left-0 w-1/2 overflow-hidden pointer-events-none">
+                                <Star className="w-7 h-7 fill-amber-400 text-amber-500" />
+                              </div>
+                            )}
+                            <button
+                              type="button"
+                              aria-label={`${halfVal.toFixed(1)} Bintang`}
+                              title={`${halfVal.toFixed(1)} ★ (+${resolveDifficultyPercentage(
+                                halfVal,
+                                difficultyMatrix
+                              ).toFixed(2)}%)`}
+                              onMouseEnter={() => setHoverStar(halfVal)}
+                              onClick={() =>
+                                setDraftDifficulty((prev) => (prev === halfVal ? 0 : halfVal))
+                              }
+                              className="absolute inset-y-0 left-0 w-1/2 cursor-pointer focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              aria-label={`${starNum.toFixed(1)} Bintang`}
+                              title={`${starNum.toFixed(1)} ★ (+${resolveDifficultyPercentage(
+                                starNum,
+                                difficultyMatrix
+                              ).toFixed(2)}%)`}
+                              onMouseEnter={() => setHoverStar(starNum)}
+                              onClick={() =>
+                                setDraftDifficulty((prev) => (prev === starNum ? 0 : starNum))
+                              }
+                              className="absolute inset-y-0 right-0 w-1/2 cursor-pointer focus:outline-none"
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {draftDifficulty > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setDraftDifficulty(0)}
+                        className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 underline cursor-pointer whitespace-nowrap"
+                      >
+                        Reset 0.0
+                      </button>
+                    )}
+                  </div>
+
+                  <select
+                    aria-label="Pilih jenjang tingkat kesulitan"
+                    value={draftDifficulty}
+                    onChange={(e) => setDraftDifficulty(Number(e.target.value) || 0)}
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]/20 focus:border-[#1E3A8A]"
+                  >
+                    {DIFFICULTY_ROW_LABELS.map((lbl, idx) => {
+                      const starVal = idx * 0.5;
+                      const pct = resolveDifficultyPercentage(starVal, difficultyMatrix);
+                      return (
+                        <option key={starVal} value={starVal}>
+                          {lbl} — +{pct.toFixed(2)}%
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                {/* 2. Metode Distribusi Allowance */}
+                <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5">
+                  <label className="block space-y-1">
+                    <span className="text-xs font-bold text-slate-800">
+                      2. Metode Distribusi Allowance
+                    </span>
+                    <select
+                      value={draftMode}
+                      onChange={(e) => {
+                        const nextMode = e.target.value as AllowanceMode;
+                        setDraftMode(nextMode);
+                        setConfigError(null);
+                        if (!requiresAllowanceInput(nextMode)) {
+                          setDraftPfdStr('');
+                        }
+                      }}
+                      className="w-full px-3 py-2 text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]/20 focus:border-[#1E3A8A]"
+                    >
+                      <option value="none">0. Tanpa Allowance (Base / 0%)</option>
+                      <option value="by_process">1. By Proses (+% Tiap Proses → Substep)</option>
+                      <option value="by_final">
+                        2. By Hasil Akhir (Distribusi Kesulitan → Substep)
+                      </option>
+                    </select>
+                  </label>
+
+                  {/* CRITICAL: Numeric % Allowance input ONLY renders when an allowance method is chosen */}
+                  {requiresAllowanceInput(draftMode) && (
+                    <label className="block space-y-1">
+                      <span className="text-xs font-semibold text-slate-700">
+                        Angka % Allowance PFD <span className="text-red-500">*</span>
+                      </span>
+                      <div className="relative">
+                        <input
+                          type="number"
+                          step="0.5"
+                          min="0"
+                          max="100"
+                          value={draftPfdStr}
+                          onChange={(e) => {
+                            setDraftPfdStr(e.target.value);
+                            setConfigError(null);
+                          }}
+                          placeholder="Masukkan persentase allowance (cth: 15)"
+                          className="w-full px-3 py-2 pr-8 text-sm font-mono-num bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]/20 focus:border-[#1E3A8A]"
+                        />
+                        <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-slate-500">
+                          %
+                        </span>
+                      </div>
+                    </label>
+                  )}
+
+                  {configError && (
+                    <p className="text-xs font-semibold text-red-600">{configError}</p>
                   )}
                 </div>
 
-                <select
-                  aria-label="Pilih jenjang tingkat kesulitan"
-                  value={draftDifficulty}
-                  onChange={(e) => setDraftDifficulty(Number(e.target.value) || 0)}
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]/20 focus:border-[#1E3A8A]"
-                >
-                  {DIFFICULTY_ROW_LABELS.map((lbl, idx) => {
-                    const starVal = idx * 0.5;
-                    const pct = resolveDifficultyPercentage(starVal, difficultyMatrix);
-                    return (
-                      <option key={starVal} value={starVal}>
-                        {lbl} — +{pct.toFixed(2)}%
-                      </option>
-                    );
-                  })}
-                </select>
+                {/* Live Impact Preview */}
+                {configLivePreview && (
+                  <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/40 p-4 space-y-2 text-xs">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-900">
+                      Pratinjau Dampak Real-Time ({activeVariant.toUpperCase()})
+                    </p>
+                    <div className="space-y-1.5 font-mono-num">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-sans text-slate-600">Base Cycle (Murni)</span>
+                        <span className="font-semibold text-slate-900">
+                          {configLivePreview.rawSec.toFixed(2)}s ·{' '}
+                          {(configLivePreview.rawSec / 3600).toFixed(4)} hr
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-sans text-slate-600">
+                          Base + Kesulitan ({draftDifficulty.toFixed(1)} ★)
+                        </span>
+                        <span className="font-semibold text-amber-800">
+                          {configLivePreview.baseWithDiffSec.toFixed(2)}s (+
+                          {(configLivePreview.baseWithDiffSec - configLivePreview.rawSec).toFixed(2)}
+                          s)
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-emerald-200/80">
+                        <span className="font-sans font-bold text-slate-900">
+                          Allowance ({getAllowanceModeLabel(draftMode, 'short')})
+                        </span>
+                        <span className="font-bold text-[#047857]">
+                          {configLivePreview.allowSec.toFixed(2)}s ·{' '}
+                          {(configLivePreview.allowSec / 3600).toFixed(4)} hr (+
+                          {(configLivePreview.allowSec - configLivePreview.rawSec).toFixed(2)}s vs
+                          Base)
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
-              {/* 2. Metode Distribusi Allowance */}
-              <div className="space-y-2.5">
-                <label className="block space-y-1">
-                  <span className="text-xs font-bold text-slate-800">
-                    2. Metode Distribusi Allowance
-                  </span>
-                  <select
-                    value={draftMode}
-                    onChange={(e) => {
-                      const nextMode = e.target.value as AllowanceMode;
-                      setDraftMode(nextMode);
-                      setConfigError(null);
-                      if (!requiresAllowanceInput(nextMode)) {
-                        setDraftPfdStr('');
-                      }
-                    }}
-                    className="w-full px-3 py-2 text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]/20 focus:border-[#1E3A8A]"
-                  >
-                    <option value="none">0. Tanpa Allowance (Base / 0%)</option>
-                    <option value="by_process">1. By Proses (+% Tiap Proses → Substep)</option>
-                    <option value="by_final">
-                      2. By Hasil Akhir (Distribusi Kesulitan → Substep)
-                    </option>
-                  </select>
-                </label>
-
-                {/* CRITICAL: Numeric % Allowance input ONLY renders when an allowance method is chosen */}
-                {requiresAllowanceInput(draftMode) && (
-                  <label className="block space-y-1">
-                    <span className="text-xs font-semibold text-slate-700">
-                      Angka % Allowance PFD <span className="text-red-500">*</span>
+              {/* RIGHT COLUMN: Rasio Insert Terminal & Rasio Terminal Auto-Cut */}
+              <div className="space-y-4">
+                {/* 3. Rasio Insert Terminal (Housing vs Assembly) */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-800">
+                      3. Rasio Insert Terminal (Housing vs Assembly)
                     </span>
-                    <div className="relative">
+                    <span className="px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-[11px] font-bold font-mono-num text-[#1E3A8A] whitespace-nowrap">
+                      H {draftHousingInsertPct}% · A {100 - draftHousingInsertPct}%
+                    </span>
+                  </div>
+
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    Menentukan pembagian pekerjaan Insert Terminal antara proses{' '}
+                    <strong>Housing (#16)</strong> dan sisa porsinya ke{' '}
+                    <strong>Assembly (#17)</strong>.
+                  </p>
+
+                  <div className="flex items-center gap-3">
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={5}
+                      value={draftHousingInsertPct}
+                      onChange={(e) => setDraftHousingInsertPct(Number(e.target.value))}
+                      className="flex-1 accent-[#1E3A8A] cursor-pointer"
+                      aria-label="Rasio Insert Terminal di Housing"
+                    />
+                    <div className="relative w-20 shrink-0">
                       <input
                         type="number"
-                        step="0.5"
-                        min="0"
-                        max="100"
-                        value={draftPfdStr}
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={draftHousingInsertPct}
                         onChange={(e) => {
-                          setDraftPfdStr(e.target.value);
-                          setConfigError(null);
+                          const v = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+                          setDraftHousingInsertPct(v);
                         }}
-                        placeholder="Masukkan persentase allowance (cth: 15)"
-                        className="w-full px-3 py-2 pr-8 text-sm font-mono-num bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]/20 focus:border-[#1E3A8A]"
+                        className="w-full px-2.5 py-1.5 pr-6 text-xs font-mono-num font-bold text-right bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]/20"
                       />
-                      <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-slate-500">
+                      <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] font-semibold text-slate-500">
                         %
                       </span>
                     </div>
-                  </label>
-                )}
+                  </div>
 
-                {configError && (
-                  <p className="text-xs font-semibold text-red-600">{configError}</p>
-                )}
-              </div>
-
-              {/* 3. Live Impact Preview */}
-              {configLivePreview && (
-                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2 text-xs">
-                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                    Pratinjau Dampak ({activeVariant.toUpperCase()})
-                  </p>
-                  <div className="space-y-1.5 font-mono-num">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-sans text-slate-600">Base Cycle (Murni)</span>
-                      <span className="font-semibold text-slate-900">
-                        {configLivePreview.rawSec.toFixed(2)}s ·{' '}
-                        {(configLivePreview.rawSec / 3600).toFixed(4)} hr
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-sans text-slate-600">
-                        Base + Kesulitan ({draftDifficulty.toFixed(1)} ★)
-                      </span>
-                      <span className="font-semibold text-amber-800">
-                        {configLivePreview.baseWithDiffSec.toFixed(2)}s (+
-                        {(configLivePreview.baseWithDiffSec - configLivePreview.rawSec).toFixed(2)}s)
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200">
-                      <span className="font-sans font-bold text-slate-800">
-                        Allowance ({getAllowanceModeLabel(draftMode, 'short')})
-                      </span>
-                      <span className="font-bold text-[#047857]">
-                        {configLivePreview.allowSec.toFixed(2)}s ·{' '}
-                        {(configLivePreview.allowSec / 3600).toFixed(4)} hr (+
-                        {(configLivePreview.allowSec - configLivePreview.rawSec).toFixed(2)}s vs Base)
-                      </span>
-                    </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[100, 75, 50, 25, 0].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setDraftHousingInsertPct(preset)}
+                        className={`px-2 py-1 rounded-md text-[11px] font-mono-num font-semibold border transition-colors cursor-pointer ${
+                          draftHousingInsertPct === preset
+                            ? 'bg-[#1E3A8A] text-white border-[#1E3A8A]'
+                            : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {preset}% H / {100 - preset}% A
+                      </button>
+                    ))}
                   </div>
                 </div>
-              )}
+
+                {/* 4. Rasio Terminal Auto-Cut */}
+                <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="text-xs font-bold text-slate-800">
+                        4. Rasio Terminal Auto-Cut (0%–100%)
+                      </span>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        Atur porsi crimping Autocutting per terminal; sisa persentase otomatis
+                        dialihkan ke Semi-Autocut &amp; Manual Crimping.
+                      </p>
+                    </div>
+                  </div>
+
+                  {acCandidateTerminals.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-3.5 py-4 text-center text-xs text-slate-500">
+                      Tidak ada terminal kandidat Auto-Cut (wire &lt; 3sq yang cocok dengan Master
+                      Auto-Cut) pada Assy ini.
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-mono-num text-slate-500">
+                          {acCandidateTerminals.length} terminal kandidat Auto-Cut
+                        </span>
+                        <div className="flex items-center gap-1">
+                          {[100, 50, 0].map((val) => (
+                            <button
+                              key={val}
+                              type="button"
+                              onClick={() => {
+                                const updated: TerminalRatios = { ...draftTerminalRatios };
+                                acCandidateTerminals.forEach((c) => {
+                                  updated[c.partNo] = val;
+                                });
+                                setDraftTerminalRatios(updated);
+                              }}
+                              className="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-[10px] font-semibold font-mono-num text-slate-700 cursor-pointer transition-colors"
+                            >
+                              Semua {val}%
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 rounded-xl border border-slate-200 bg-slate-50/40">
+                        {acCandidateTerminals.map((cand) => {
+                          const currentVal =
+                            cand.partNo in draftTerminalRatios
+                              ? draftTerminalRatios[cand.partNo]
+                              : 100;
+                          return (
+                            <div
+                              key={cand.partNo}
+                              className="px-3 py-2.5 flex items-center justify-between gap-3 hover:bg-white transition-colors"
+                            >
+                              <div className="min-w-0">
+                                <div className="text-xs font-bold font-mono-num text-slate-900 truncate">
+                                  {cand.partNo}
+                                </div>
+                                <div className="text-[10px] font-mono-num text-slate-500">
+                                  {cand.count} ujung · AC {currentVal}% / Man {100 - currentVal}%
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-2 shrink-0">
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={100}
+                                  step={10}
+                                  value={currentVal}
+                                  onChange={(e) =>
+                                    setDraftTerminalRatios((prev) => ({
+                                      ...prev,
+                                      [cand.partNo]: Number(e.target.value),
+                                    }))
+                                  }
+                                  className="w-24 accent-[#047857] cursor-pointer"
+                                  aria-label={`Rasio Auto-Cut ${cand.partNo}`}
+                                />
+                                <div className="relative w-16">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={100}
+                                    step={1}
+                                    value={currentVal}
+                                    onChange={(e) => {
+                                      const v = Math.max(
+                                        0,
+                                        Math.min(100, Number(e.target.value) || 0)
+                                      );
+                                      setDraftTerminalRatios((prev) => ({
+                                        ...prev,
+                                        [cand.partNo]: v,
+                                      }));
+                                    }}
+                                    className="w-full px-2 py-1 pr-5 text-xs font-mono-num font-bold text-right bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[#047857]/20"
+                                  />
+                                  <span className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[10px] font-semibold text-slate-500">
+                                    %
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
             </div>
 
-            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setConfigModalOpen(false)}
-                className="px-4 py-2 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
-              >
-                Batal
-              </button>
-              <button
-                type="button"
-                onClick={handleApplyConfig}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1E3A8A] hover:bg-[#172E6E] text-white text-xs font-semibold cursor-pointer shadow-xs"
-              >
-                <Check className="w-3.5 h-3.5" />
-                <span>Terapkan ke Preview</span>
-              </button>
+            <div className="px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-3 shrink-0">
+              <p className="text-[11px] text-slate-500">
+                Perubahan langsung dihitung ulang di preview setelah klik{' '}
+                <strong>Terapkan ke Preview</strong>.
+              </p>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setConfigModalOpen(false)}
+                  className="px-4 py-2 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={handleApplyConfig}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1E3A8A] hover:bg-[#172E6E] text-white text-xs font-semibold cursor-pointer shadow-xs"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>Terapkan ke Preview</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -2192,6 +2468,15 @@ export function AssyDetailModal({
           bundle={sourceInspectBundle}
           uiLang={uiLang}
           onClose={() => setSourceInspectTarget(null)}
+        />
+      )}
+
+      {assyRefreshHistoryOpen && (
+        <AssyRefreshHistoryModal
+          record={workingRecord}
+          events={assyRefreshEvents}
+          onPrintPdf={onPrintRefreshHistoryPdf}
+          onClose={() => setAssyRefreshHistoryOpen(false)}
         />
       )}
     </div>

@@ -2100,6 +2100,7 @@ export default function App() {
           stdDb={stdDb}
           autoCutList={autoCutList}
           feederList={feederList}
+          refreshHistory={refreshHistory}
           currentUserName={currentUserName || undefined}
           onSaveRecord={(finalRec) =>
             handleCommitAssyRecord(finalRec, draftPreviewState.originalRecord, true)
@@ -2115,6 +2116,7 @@ export default function App() {
           onPrintPdf={(rec, mode, lang, layout) =>
             setPdfPreview({ record: rec, mode, lang, layout })
           }
+          onPrintRefreshHistoryPdf={(entry) => setPdfHistoryEntry(entry)}
         />
       )}
 
@@ -2126,6 +2128,7 @@ export default function App() {
           stdDb={stdDb}
           autoCutList={autoCutList}
           feederList={feederList}
+          refreshHistory={refreshHistory}
           currentUserName={currentUserName || undefined}
           onSaveRecord={(finalRec) => handleCommitAssyRecord(finalRec, detailRecord, false)}
           onClose={() => setDetailRecord(null)}
@@ -2138,6 +2141,7 @@ export default function App() {
           onPrintPdf={(rec, mode, lang, layout) =>
             setPdfPreview({ record: rec, mode, lang, layout })
           }
+          onPrintRefreshHistoryPdf={(entry) => setPdfHistoryEntry(entry)}
         />
       )}
 
