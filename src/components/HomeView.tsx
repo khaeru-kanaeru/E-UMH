@@ -391,7 +391,7 @@ export function HomeView({
               </div>
 
               <h1 className="text-3xl lg:text-[34px] font-bold tracking-tight text-slate-900 leading-[1.2] [text-wrap:balance]">
-                Kalkulasi Base Cycle Time &amp; Standard UMH Wire Harness
+                E-Calculation Base Cycle Time &amp; UMH Standard Computation For Wiring Harness Manufacture
               </h1>
 
               <p className="text-[15px] leading-relaxed text-slate-600 max-w-xl">

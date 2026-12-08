@@ -17,6 +17,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import estaLogoUrl from './assets/esta-logo.webp';
 import { AssyDetailModal } from './components/AssyDetailModal';
 import { AutoCutFeederView } from './components/AutoCutFeederView';
 import { DatabaseAssyView } from './components/DatabaseAssyView';
@@ -1711,21 +1712,18 @@ export default function App() {
               {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
 
-            {/* Clean Japanese Precision Engineering Mark */}
-            <div
-              className="hidden sm:flex w-8 h-8 rounded-xl bg-[#1E3A8A] text-white items-center justify-center shrink-0"
-              aria-hidden="true"
-            >
-              <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2">
-                <rect x="4" y="4" width="16" height="16" rx="3" strokeOpacity="0.45" />
-                <path d="M8 9h8M8 12h5M8 15h8" strokeLinecap="round" />
-                <circle cx="16.5" cy="12" r="1.25" fill="currentColor" stroke="none" />
-              </svg>
-            </div>
-
-            <span className="text-base sm:text-[17px] font-bold tracking-tight text-slate-900 whitespace-nowrap truncate">
-              STD / UMH Wire Harness Studio
-            </span>
+            <img
+              src={estaLogoUrl}
+              onError={(e) => {
+                const target = e.currentTarget;
+                const fallback = `${import.meta.env.BASE_URL}assets/aistudio/esta-logo_2782e44a.webp`;
+                if (!target.src.endsWith('esta-logo_2782e44a.webp')) {
+                  target.src = fallback;
+                }
+              }}
+              alt="ESTA"
+              className="h-9 sm:h-10 w-auto object-contain shrink-0 select-none"
+            />
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
