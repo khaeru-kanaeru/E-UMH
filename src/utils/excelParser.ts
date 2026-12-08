@@ -5,6 +5,7 @@ import {
   AllowanceMode,
   AssemblyComponents,
   AssemblyCotItem,
+  AssyInputPayload,
   AssyParams,
   AutoCutItem,
   FeederItem,
@@ -14,6 +15,76 @@ import {
   TerminalRatios,
 } from '../types/umh';
 import { calculateSpotTapeFromPartList } from './spotTapeCalculator';
+
+const MAX_UPLOAD_FILE_BYTES = 35 * 1024 * 1024; // 35 MB safety guard against browser OOM
+const MAX_CSV_ROWS = 150_000;
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeObjectKey(key: string): boolean {
+  return Boolean(key) && !UNSAFE_OBJECT_KEYS.has(key);
+}
+
+/**
+ * Strips NUL bytes, non-printable ASCII control chars (except \t/\n), zero-width Unicode chars,
+ * and converts non-breaking spaces (NBSP) into standard spaces so ERP/SAP copy-pasted cells never corrupt lookups.
+ */
+function sanitizeCellText(raw: string): string {
+  return raw
+    .replace(/\u0000/g, '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/[\x01-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+    .trim();
+}
+
+function validateUploadFile(file: File): void {
+  if (!file || typeof file.size !== 'number') {
+    throw new Error('File tidak valid atau gagal dibaca.');
+  }
+  if (file.size === 0) {
+    throw new Error(`File "${file.name}" kosong (0 byte). Pastikan file memiliki data sebelum diunggah.`);
+  }
+  if (file.size > MAX_UPLOAD_FILE_BYTES) {
+    const mb = (file.size / (1024 * 1024)).toFixed(1);
+    throw new Error(
+      `Ukuran file "${file.name}" (${mb} MB) melebihi batas aman 35 MB. Hapus sheet/gambar tidak terpakai lalu unggah ulang.`
+    );
+  }
+}
+
+async function safeReadWorkbook(
+  file: File,
+  options?: { cellStyles?: boolean; cellHTML?: boolean; cellNF?: boolean }
+): Promise<ReturnType<typeof XLSX.read>> {
+  validateUploadFile(file);
+  const buf = await file.arrayBuffer();
+  await yieldToMain();
+  try {
+    const wb = XLSX.read(new Uint8Array(buf), {
+      type: 'array',
+      cellStyles: options?.cellStyles ?? false,
+      cellHTML: options?.cellHTML ?? false,
+      cellNF: options?.cellNF ?? false,
+    });
+    if (!wb || !Array.isArray(wb.SheetNames) || wb.SheetNames.length === 0) {
+      throw new Error(`File "${file.name}" tidak memiliki sheet yang dapat dibaca.`);
+    }
+    return wb;
+  } catch (err) {
+    const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+    if (msg.includes('password') || msg.includes('encrypted') || msg.includes('decrypt')) {
+      throw new Error(
+        `File "${file.name}" terkunci password/terenkripsi. Buka proteksi file di Excel terlebih dahulu lalu unggah ulang.`
+      );
+    }
+    if (msg.includes('tidak memiliki sheet')) {
+      throw err;
+    }
+    throw new Error(
+      `File "${file.name}" rusak (corrupt) atau bukan format Excel (.xlsx/.xls) yang valid. Simpan ulang melalui Microsoft Excel lalu coba lagi.`
+    );
+  }
+}
 
 function yieldToMain(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -122,14 +193,23 @@ function sheetToSafeGrid(ws: Record<string, any> | undefined): string[][] {
     }
     if (pos.r < 0 || pos.c < 0 || pos.c > 200 || pos.r > 150000) continue;
 
-    // Prefer formatted string if cell is percentage so "15.0%" stays "15.0%" instead of 0.15
+    // Prefer formatted string if cell is percentage or leading-zero code (e.g. "001234")
     let textVal = '';
-    if (typeof cell.w === 'string' && cell.w.includes('%')) {
-      textVal = cell.w.trim();
+    const formattedW = typeof cell.w === 'string' ? sanitizeCellText(cell.w) : '';
+    if (formattedW && formattedW.includes('%')) {
+      textVal = formattedW;
+    } else if (cell.t === 'n' && formattedW && /^0\d+$/.test(formattedW)) {
+      textVal = formattedW;
+    } else if (typeof cell.v === 'number') {
+      if (!Number.isFinite(cell.v)) continue;
+      // Avoid IEEE-754 precision artifacts like 12.300000000000001
+      textVal = Number.isInteger(cell.v)
+        ? String(cell.v)
+        : String(Number(cell.v.toPrecision(12)));
     } else if (cell.v !== undefined && cell.v !== null) {
-      textVal = String(cell.v).trim();
-    } else if (typeof cell.w === 'string') {
-      textVal = cell.w.trim();
+      textVal = sanitizeCellText(String(cell.v));
+    } else if (formattedW) {
+      textVal = formattedW;
     }
 
     if (textVal === '' || isInvalidCellValue(textVal)) continue;
@@ -165,49 +245,86 @@ function sheetToSafeGrid(ws: Record<string, any> | undefined): string[][] {
 }
 
 /**
- * Fast RFC-4180 CSV parser supporting comma or semicolon delimiters, quoted values, and UTF-8 BOM.
+ * Full RFC-4180 character-level CSV parser supporting comma, semicolon, or tab delimiters,
+ * multiline quoted values ("Part A\nNote"), escaped quotes (""), UTF-8 BOM, and control-char sanitization.
  */
 function parseCsvTextToGrid(rawText: string): string[][] {
-  const cleaned = rawText.replace(/^\uFEFF/, '');
-  const lines = cleaned.split(/\r\n|\n|\r/);
+  const cleaned = rawText.replace(/^\uFEFF/, '').replace(/\u0000/g, '');
+  if (!cleaned.trim()) return [];
 
-  // Detect delimiter from first non-empty line
+  // Detect delimiter from first non-empty line outside quotes
   let delimiter = ',';
-  for (const ln of lines) {
-    const t = ln.trim();
-    if (!t) continue;
-    const commas = (t.match(/,/g) || []).length;
-    const semis = (t.match(/;/g) || []).length;
-    if (semis > commas) delimiter = ';';
-    break;
+  {
+    let inQ = false;
+    let commas = 0;
+    let semis = 0;
+    let tabs = 0;
+    let sawContent = false;
+    for (let i = 0; i < cleaned.length; i += 1) {
+      const ch = cleaned[i];
+      if (ch === '"') {
+        if (inQ && cleaned[i + 1] === '"') {
+          i += 1;
+        } else {
+          inQ = !inQ;
+        }
+      } else if (!inQ && (ch === '\n' || ch === '\r')) {
+        if (sawContent) break;
+      } else {
+        if (ch !== ' ' && ch !== '\t') sawContent = true;
+        if (!inQ) {
+          if (ch === ',') commas += 1;
+          else if (ch === ';') semis += 1;
+          else if (ch === '\t') tabs += 1;
+        }
+      }
+    }
+    if (semis > commas && semis >= tabs) delimiter = ';';
+    else if (tabs > commas && tabs > semis) delimiter = '\t';
   }
 
   const grid: string[][] = [];
-  for (let li = 0; li < lines.length; li++) {
-    const line = lines[li];
-    if (line === '' && li === lines.length - 1) continue;
+  let row: string[] = [];
+  let cur = '';
+  let inQuotes = false;
 
-    const row: string[] = [];
-    let cur = '';
-    let inQuotes = false;
-
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const ch = cleaned[i];
+    if (inQuotes) {
       if (ch === '"') {
-        if (inQuotes && line[i + 1] === '"') {
+        if (cleaned[i + 1] === '"') {
           cur += '"';
-          i++;
+          i += 1;
         } else {
-          inQuotes = !inQuotes;
+          inQuotes = false;
         }
-      } else if (ch === delimiter && !inQuotes) {
-        row.push(cur.trim());
-        cur = '';
       } else {
         cur += ch;
       }
+      continue;
     }
-    row.push(cur.trim());
+
+    if (ch === '"' && cur.length === 0) {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(sanitizeCellText(cur));
+      cur = '';
+    } else if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && cleaned[i + 1] === '\n') {
+        i += 1;
+      }
+      row.push(sanitizeCellText(cur));
+      cur = '';
+      grid.push(row);
+      row = [];
+      if (grid.length >= MAX_CSV_ROWS) break;
+    } else {
+      cur += ch;
+    }
+  }
+
+  if (cur.length > 0 || row.length > 0) {
+    row.push(sanitizeCellText(cur));
     grid.push(row);
   }
 
@@ -2212,6 +2329,7 @@ export function parsePartMasterFromGrid(grid: unknown[][]): {
         const row = grid[rr] || [];
         const term = normalizePartNumber(row[termCol]).toUpperCase();
         if (!term) break;
+        if (!isSafeObjectKey(term)) continue;
         const pct = parsePercentValue(row[ratioCol]);
         terminalRatios[term] = pct;
       }
@@ -2600,6 +2718,8 @@ export async function parseMasterWorkbook(
   let strictNamedMode = false;
   let ignoredSheets: string[] = [];
 
+  validateUploadFile(file);
+
   if (isCsv) {
     const text = await file.text();
     await yieldToMain();
@@ -2607,10 +2727,7 @@ export async function parseMasterWorkbook(
     sheetNames = ['CSV'];
     sheetsMap.set('CSV', grid);
   } else {
-    const buf = await file.arrayBuffer();
-    await yieldToMain();
-    const wb = XLSX.read(new Uint8Array(buf), {
-      type: 'array',
+    const wb = await safeReadWorkbook(file, {
       cellStyles: false,
       cellHTML: false,
       cellNF: false,
@@ -2825,16 +2942,15 @@ export async function parseSingleSheetGrid(
   file: File,
   targetType: 'pl' | 'ppcs' | 'dwg' | 'marker'
 ): Promise<unknown[][]> {
+  validateUploadFile(file);
+
   if (file.name.toLowerCase().endsWith('.csv')) {
     const text = await file.text();
     await yieldToMain();
     return parseCsvTextToGrid(text);
   }
 
-  const buf = await file.arrayBuffer();
-  await yieldToMain();
-  const wb = XLSX.read(new Uint8Array(buf), {
-    type: 'array',
+  const wb = await safeReadWorkbook(file, {
     cellStyles: false,
     cellHTML: false,
     cellNF: false,
@@ -3112,14 +3228,15 @@ async function readFileToCandidateGrids(
   file: File,
   preferredSheetRegex: RegExp
 ): Promise<{ sheetName: string; grid: string[][] }> {
+  validateUploadFile(file);
   const ext = file.name.toLowerCase();
   if (ext.endsWith('.csv') || ext.endsWith('.txt')) {
     const text = await file.text();
+    await yieldToMain();
     return { sheetName: file.name, grid: parseCsvTextToGrid(text) };
   }
 
-  const buf = await file.arrayBuffer();
-  const wb = XLSX.read(buf, { type: 'array' });
+  const wb = await safeReadWorkbook(file);
   const sheetNames: string[] = wb.SheetNames || [];
   if (sheetNames.length === 0) {
     return { sheetName: '', grid: [] };
@@ -3509,5 +3626,143 @@ export function exportFeederTemplateXlsx(currentList: FeederItem[] = []): void {
   ws['!cols'] = [{ wch: 28 }];
   XLSX.utils.book_append_sheet(wb, ws, 'Feeder List');
   XLSX.writeFile(wb, 'Database_Feeder_List.xlsx');
+}
+
+export interface SanitizedJsonImportResult {
+  payloads: AssyInputPayload[];
+  skippedCount: number;
+}
+
+/**
+ * Validates and sanitizes raw JSON backup data before restoring into local/Firestore state,
+ * preventing malformed or corrupted JSON files from crashing calculation or polluting the database.
+ */
+export function validateAndSanitizeAssyPayloads(raw: unknown): SanitizedJsonImportResult {
+  if (!Array.isArray(raw)) {
+    throw new Error('Format JSON tidak valid: root dokumen harus berupa array data Assy.');
+  }
+
+  const allowedModes = new Set<AllowanceMode>(['none', 'by_process', 'by_final']);
+  const payloads: AssyInputPayload[] = [];
+  const seenIds = new Set<string>();
+  let skippedCount = 0;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      skippedCount += 1;
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const rawParams = rec.params as Record<string, unknown> | undefined;
+    if (!rawParams || typeof rawParams !== 'object' || Array.isArray(rawParams)) {
+      skippedCount += 1;
+      continue;
+    }
+
+    const assyNo = sanitizeCellText(String(rawParams.assyNo ?? '')).slice(0, 120);
+    if (!assyNo) {
+      skippedCount += 1;
+      continue;
+    }
+
+    const baseId = sanitizeCellText(String(rec.id ?? '')) || `import_${Date.now()}_${i}`;
+    let uniqueId = baseId;
+    if (seenIds.has(uniqueId)) {
+      uniqueId = `${baseId}_${i}`;
+    }
+    seenIds.add(uniqueId);
+
+    const rawMode = String(rawParams.allowanceMode ?? 'by_process') as AllowanceMode;
+    const allowanceMode: AllowanceMode = allowedModes.has(rawMode) ? rawMode : 'by_process';
+
+    const masterCct = Math.max(0, Math.round(Number(rawParams.masterCct) || 0));
+    const lotVal = Number(rawParams.lot);
+    const pfdVal = Number(rawParams.pfdAllowancePct);
+    const diffVal = Number(rawParams.difficultyRating);
+
+    const rawComp = (rec.assemblyComponents as Record<string, unknown> | undefined) || {};
+    const assemblyComponents: AssemblyComponents = {
+      markerQty: Math.max(0, Number(rawComp.markerQty) || 0),
+      spotTapeQty: Math.max(0, Number(rawComp.spotTapeQty) || 0),
+      namePlateQty: Math.max(0, Number(rawComp.namePlateQty) || 0),
+      clipQty: Math.max(0, Number(rawComp.clipQty) || 0),
+      clampQty: Math.max(0, Number(rawComp.clampQty) || 0),
+      ...(rawComp.markerList && Array.isArray(rawComp.markerList)
+        ? { markerList: rawComp.markerList as MarkerListItem[] }
+        : {}),
+    };
+
+    const rawRatios = (rec.terminalRatios as Record<string, unknown> | undefined) || {};
+    const terminalRatios: TerminalRatios = {};
+    if (rawRatios && typeof rawRatios === 'object' && !Array.isArray(rawRatios)) {
+      for (const [k, v] of Object.entries(rawRatios)) {
+        if (!isSafeObjectKey(k)) continue;
+        const n = Number(v);
+        if (Number.isFinite(n)) {
+          terminalRatios[k] = Math.max(0, Math.min(100, n));
+        }
+      }
+    }
+
+    const partList = Array.isArray(rec.partList)
+      ? (rec.partList as PartListItem[]).filter((r) => Boolean(r && typeof r === 'object')).slice(0, 2000)
+      : [];
+    const ppcsList = Array.isArray(rec.ppcsList)
+      ? (rec.ppcsList as PpcsWireItem[]).filter((r) => Boolean(r && typeof r === 'object')).slice(0, 5000)
+      : [];
+    const assemblyCotList = Array.isArray(rec.assemblyCotList)
+      ? (rec.assemblyCotList as AssemblyCotItem[]).filter((r) => Boolean(r && typeof r === 'object')).slice(0, 1500)
+      : [];
+
+    const housingPct = Number(rawParams.housingInsertRatioPct);
+    const assemblyPct = Number(rawParams.assemblyInsertRatioPct);
+
+    const params: AssyParams = {
+      assyNo,
+      customer: sanitizeCellText(String(rawParams.customer ?? '')).slice(0, 120),
+      masterCct,
+      lot: Number.isFinite(lotVal) && lotVal > 0 ? Math.round(lotVal) : 15,
+      pfdAllowancePct: Number.isFinite(pfdVal) ? Math.max(0, Math.min(100, pfdVal)) : 0,
+      allowanceMode,
+      ...(Number.isFinite(diffVal) && diffVal >= 1 && diffVal <= 5
+        ? { difficultyRating: Math.round(diffVal) }
+        : {}),
+      ...(typeof rawParams.allowanceConfigured === 'boolean'
+        ? { allowanceConfigured: rawParams.allowanceConfigured }
+        : {}),
+      ...(Number.isFinite(housingPct)
+        ? { housingInsertRatioPct: Math.max(0, Math.min(100, housingPct)) }
+        : {}),
+      ...(Number.isFinite(assemblyPct)
+        ? { assemblyInsertRatioPct: Math.max(0, Math.min(100, assemblyPct)) }
+        : {}),
+      ...(typeof rawParams.hasCustomInsertRatio === 'boolean'
+        ? { hasCustomInsertRatio: rawParams.hasCustomInsertRatio }
+        : {}),
+    };
+
+    payloads.push({
+      id: uniqueId,
+      createdAt:
+        typeof rec.createdAt === 'string' && rec.createdAt ? rec.createdAt : new Date().toISOString(),
+      updatedAt:
+        typeof rec.updatedAt === 'string' && rec.updatedAt ? rec.updatedAt : new Date().toISOString(),
+      ...(typeof rec.createdByUid === 'string' ? { createdByUid: rec.createdByUid } : {}),
+      ...(typeof rec.createdByName === 'string' ? { createdByName: rec.createdByName } : {}),
+      ...(typeof rec.createdByEmail === 'string' ? { createdByEmail: rec.createdByEmail } : {}),
+      ...(typeof rec.updatedByUid === 'string' ? { updatedByUid: rec.updatedByUid } : {}),
+      ...(typeof rec.updatedByName === 'string' ? { updatedByName: rec.updatedByName } : {}),
+      ...(typeof rec.updatedByEmail === 'string' ? { updatedByEmail: rec.updatedByEmail } : {}),
+      params,
+      assemblyComponents,
+      partList,
+      ppcsList,
+      assemblyCotList,
+      terminalRatios,
+    });
+  }
+
+  return { payloads, skippedCount };
 }
 

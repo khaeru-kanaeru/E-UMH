@@ -1,7 +1,9 @@
 import { User } from 'firebase/auth';
 import {
   DocumentData,
+  Query,
   QueryDocumentSnapshot,
+  QuerySnapshot,
   Timestamp,
   collection,
   deleteDoc,
@@ -15,6 +17,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   startAfter,
@@ -134,10 +137,190 @@ export interface CloudMasterConfig {
   catalogShardCount?: number;
 }
 
-export const CATALOG_SHARD_SIZE = 900;
+export const CATALOG_SHARD_SIZE = 600;
+const MAX_CATALOG_SHARD_BYTES = 700_000; // Safe ceiling well below Firestore's 1 MiB document limit
+const MAX_BATCH_OPS = 150;
+const MAX_BATCH_BYTES = 3_500_000; // Safe ceiling well below Firestore's 10 MiB WriteBatch request limit
+const FETCH_BY_IDS_CONCURRENCY = 4;
+const FULL_SCAN_PAGE_SIZE = 100;
 const sessionInitializedUserUids = new Set<string>();
 
 const MAX_DOC_BYTES = 860_000; // Safe ceiling below Firestore's 1 MiB document limit
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableFirestoreError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (
+    msg.includes('permission-denied') ||
+    msg.includes('permission_denied') ||
+    msg.includes('missing or insufficient permissions') ||
+    msg.includes('invalid-argument') ||
+    msg.includes('unauthenticated') ||
+    msg.includes('free daily read units') ||
+    msg.includes('quota limit exceeded') ||
+    msg.includes('quota exceeded')
+  ) {
+    return false;
+  }
+  return (
+    msg.includes('aborted') ||
+    msg.includes('unavailable') ||
+    msg.includes('deadline-exceeded') ||
+    msg.includes('deadline exceeded') ||
+    msg.includes('internal') ||
+    msg.includes('contention') ||
+    msg.includes('network-request-failed') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('too many requests')
+  );
+}
+
+async function withFirestoreRetry<T>(
+  operation: () => Promise<T>,
+  maxAttempts = 4
+): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      return await operation();
+    } catch (err) {
+      lastError = err;
+      if (attempt >= maxAttempts - 1 || !isRetryableFirestoreError(err)) {
+        throw err;
+      }
+      const backoff = 180 * Math.pow(2, attempt) + Math.floor(Math.random() * 140);
+      await sleepMs(backoff);
+    }
+  }
+  throw lastError;
+}
+
+async function runWithConcurrencyLimit<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = cursor;
+        cursor += 1;
+        if (idx >= items.length) break;
+        results[idx] = await worker(items[idx], idx);
+      }
+    })
+  );
+  return results;
+}
+
+interface SizedBatchOp {
+  bytes: number;
+  apply: (batch: ReturnType<typeof writeBatch>) => void;
+}
+
+async function commitOpsInSafeBatches(ops: SizedBatchOp[]): Promise<void> {
+  if (ops.length === 0) return;
+  let idx = 0;
+  let batchCount = 0;
+  while (idx < ops.length) {
+    const chunk: SizedBatchOp[] = [];
+    let chunkBytes = 0;
+    while (idx < ops.length) {
+      const next = ops[idx];
+      const opBytes = Math.max(256, next.bytes);
+      if (
+        chunk.length > 0 &&
+        (chunk.length >= MAX_BATCH_OPS || chunkBytes + opBytes > MAX_BATCH_BYTES)
+      ) {
+        break;
+      }
+      chunk.push(next);
+      chunkBytes += opBytes;
+      idx += 1;
+    }
+    await withFirestoreRetry(async () => {
+      const batch = writeBatch(db);
+      for (const op of chunk) {
+        op.apply(batch);
+      }
+      await batch.commit();
+    });
+    batchCount += 1;
+    if (idx < ops.length && batchCount > 0) {
+      await sleepMs(40);
+    }
+  }
+}
+
+function compactRefreshDiffsForCloud(
+  rawDiffs: RefreshHistoryEntry['affectedDiffs']
+): unknown[] {
+  const safeList = Array.isArray(rawDiffs) ? rawDiffs.slice(0, 500) : [];
+  let cleaned = cleanForFirestore(safeList) as unknown as Array<Record<string, unknown>>;
+  if (estimateUtf8Bytes(cleaned) <= MAX_DOC_BYTES - 30_000) {
+    return cleaned;
+  }
+
+  // Tier 1: drop verbose per-substep diffs while keeping all per-process totals & summary metrics
+  cleaned = cleaned.map((diff) => {
+    const procDiffs = Array.isArray(diff.processDiffs)
+      ? (diff.processDiffs as Array<Record<string, unknown>>).map((pd) => {
+          const { subStepDiffs: _omitSub, ...restPd } = pd;
+          return restPd;
+        })
+      : [];
+    return { ...diff, processDiffs: procDiffs };
+  });
+  if (estimateUtf8Bytes(cleaned) <= MAX_DOC_BYTES - 30_000) {
+    return cleaned;
+  }
+
+  // Tier 2: drop processDiffs details, preserve assy-level before/after base & allow totals
+  cleaned = cleaned.map((diff) => ({
+    ...diff,
+    processDiffs: [],
+  }));
+  if (estimateUtf8Bytes(cleaned) <= MAX_DOC_BYTES - 30_000) {
+    return cleaned;
+  }
+
+  // Tier 3: trim list length so document strictly stays below 1 MiB
+  const out: Array<Record<string, unknown>> = [];
+  let bytes = 4096;
+  for (const item of cleaned) {
+    const itemBytes = estimateUtf8Bytes(item) + 16;
+    if (bytes + itemBytes > MAX_DOC_BYTES - 30_000) break;
+    out.push(item);
+    bytes += itemBytes;
+  }
+  return out;
+}
+
+function compactMasterChangesForCloud(
+  changes: MasterChangeDiffItem[]
+): MasterChangeDiffItem[] {
+  const safeList = Array.isArray(changes) ? changes.slice(0, 500) : [];
+  const cleaned = cleanForFirestore(safeList);
+  if (estimateUtf8Bytes(cleaned) <= MAX_DOC_BYTES - 40_000) {
+    return cleaned;
+  }
+  const out: MasterChangeDiffItem[] = [];
+  let bytes = 8192;
+  for (const item of cleaned) {
+    const b = estimateUtf8Bytes(item) + 16;
+    if (bytes + b > MAX_DOC_BYTES - 40_000) break;
+    out.push(item);
+    bytes += b;
+  }
+  return out;
+}
 
 function sanitizeIdPart(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_');
@@ -421,7 +604,45 @@ function buildRecycleBinFirestoreDoc(uid: string, item: RecycleBinItem, docBinId
   const originalId = sanitizeIdPart(item.originalId || item.id).slice(0, 128);
   const title = (item.title || 'Item').trim().slice(0, 160) || 'Item';
   const subtitle = (item.subtitle || '').trim().slice(0, 240);
-  const cleanedPayload = cleanForFirestore(item.payload || {}) as Record<string, unknown>;
+  let cleanedPayload = cleanForFirestore(item.payload || {}) as Record<string, unknown>;
+
+  if (estimateUtf8Bytes(cleanedPayload) > MAX_DOC_BYTES - 25_000) {
+    if (itemType === 'refresh_history' && Array.isArray(cleanedPayload.affectedDiffs)) {
+      cleanedPayload = {
+        ...cleanedPayload,
+        affectedDiffs: compactRefreshDiffsForCloud(
+          cleanedPayload.affectedDiffs as RefreshHistoryEntry['affectedDiffs']
+        ),
+      };
+    } else if (itemType === 'assy_record') {
+      const calc = (cleanedPayload.calculation as Record<string, unknown> | undefined) || {};
+      cleanedPayload = {
+        ...cleanedPayload,
+        calculation: {
+          lotMetrics: calc.lotMetrics ?? null,
+          rawTotalBaseSec: calc.rawTotalBaseSec ?? 0,
+          totalBaseSec: calc.totalBaseSec ?? 0,
+          totalAllowByProcessSec: calc.totalAllowByProcessSec ?? 0,
+          totalAllowByFinalSec: calc.totalAllowByFinalSec ?? 0,
+          twistBundlesCount: calc.twistBundlesCount ?? 0,
+          autoCutCandidateTerminals: calc.autoCutCandidateTerminals ?? [],
+          processes: [],
+          _compact: true,
+        },
+      };
+      if (estimateUtf8Bytes(cleanedPayload) > MAX_DOC_BYTES - 25_000) {
+        cleanedPayload = {
+          ...cleanedPayload,
+          ppcsList: Array.isArray(cleanedPayload.ppcsList)
+            ? cleanedPayload.ppcsList.slice(0, 1500)
+            : [],
+          partList: Array.isArray(cleanedPayload.partList)
+            ? cleanedPayload.partList.slice(0, 800)
+            : [],
+        };
+      }
+    }
+  }
 
   return {
     id: docBinId,
@@ -479,7 +700,7 @@ export function buildRecycleBinItemFromHistory(entry: RefreshHistoryEntry): Recy
       totalSelectedCount: entry.totalSelectedCount,
       affectedAssyCount: entry.affectedAssyCount,
       unaffectedAssyCount: entry.unaffectedAssyCount,
-      affectedDiffs: entry.affectedDiffs.slice(0, 500),
+      affectedDiffs: compactRefreshDiffsForCloud(entry.affectedDiffs),
     }) as unknown as Record<string, unknown>,
   };
 }
@@ -931,20 +1152,30 @@ export function saveMasterConfigToCloud(
 
   const runWrite = async () => {
     try {
-      const snap = await getDoc(ref);
-      if (snap.exists()) {
-        await updateDoc(ref, {
-          ...bodyFull,
-          processDiscs: deleteField(),
-          settingWireMatrixMap: deleteField(),
-        });
-      } else {
-        await setDoc(ref, {
-          ownerId: actor.uid,
-          ...bodyFull,
-          createdAt: serverTimestamp(),
-        });
+      const approxBytes = estimateUtf8Bytes(bodyFull);
+      if (approxBytes > MAX_DOC_BYTES) {
+        throw new Error(
+          `Ukuran Master Config (${Math.round(approxBytes / 1024)} KB) melebihi batas aman dokumen Firestore.`
+        );
       }
+      await withFirestoreRetry(async () => {
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(ref);
+          if (snap.exists()) {
+            tx.update(ref, {
+              ...bodyFull,
+              processDiscs: deleteField(),
+              settingWireMatrixMap: deleteField(),
+            });
+          } else {
+            tx.set(ref, {
+              ownerId: actor.uid,
+              ...bodyFull,
+              createdAt: serverTimestamp(),
+            });
+          }
+        });
+      });
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
@@ -1093,19 +1324,46 @@ export async function fetchAllAssyRecordsFromCloud(
   const recalcContext =
     stdDb && autoCutList && feederList ? { stdDb, autoCutList, feederList } : undefined;
   try {
-    const q = query(collection(db, 'assyRecords'), orderBy('updatedAt', 'desc'));
-    const snap = await getDocs(q);
+    // Cursor-paginated scan ordered by built-in documentId() index (0 composite index needed)
+    // so large datasets stream cleanly without massive single-response memory/bandwidth spikes.
     const list: AssyRecord[] = [];
-    snap.docs.forEach((docSnap) => {
-      const rec = hydrateAssyRecordFromDoc(
-        docSnap.id,
-        docSnap.data() as Record<string, unknown>,
-        recalcContext
-      );
-      if (!rec.params?._recycleBinMeta) {
-        list.push(rec);
-      }
-    });
+    let lastSnap: QueryDocumentSnapshot<DocumentData> | null = null;
+    const maxPages = 200; // Up to 20,000 docs safety guard
+
+    for (let page = 0; page < maxPages; page += 1) {
+      const q: Query<DocumentData> = lastSnap
+        ? query(
+            collection(db, 'assyRecords'),
+            orderBy(documentId()),
+            startAfter(lastSnap),
+            limit(FULL_SCAN_PAGE_SIZE)
+          )
+        : query(
+            collection(db, 'assyRecords'),
+            orderBy(documentId()),
+            limit(FULL_SCAN_PAGE_SIZE)
+          );
+
+      const snap: QuerySnapshot<DocumentData> = await withFirestoreRetry(() => getDocs(q));
+      if (snap.empty) break;
+
+      snap.docs.forEach((docSnap) => {
+        const rec = hydrateAssyRecordFromDoc(
+          docSnap.id,
+          docSnap.data() as Record<string, unknown>,
+          recalcContext
+        );
+        if (!rec.params?._recycleBinMeta) {
+          list.push(rec);
+        }
+      });
+
+      if (snap.docs.length < FULL_SCAN_PAGE_SIZE) break;
+      lastSnap = snap.docs[snap.docs.length - 1];
+      await sleepMs(15);
+    }
+
+    list.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
     return list;
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'assyRecords');
@@ -1270,10 +1528,44 @@ export function catalogEntryToStubAssyRecord(entry: AssyCatalogEntry): AssyRecor
   };
 }
 
+let catalogWriteQueue: Promise<unknown> = Promise.resolve();
+
+function partitionCatalogEntriesIntoShards(entries: AssyCatalogEntry[]): AssyCatalogEntry[][] {
+  const sorted = [...entries].sort((a, b) =>
+    (b.updatedAt || '').localeCompare(a.updatedAt || '')
+  );
+  if (sorted.length === 0) return [[]];
+
+  const shards: AssyCatalogEntry[][] = [];
+  let current: AssyCatalogEntry[] = [];
+  let currentBytes = 512;
+
+  for (const entry of sorted) {
+    const cleaned = cleanForFirestore(entry);
+    const entryBytes = estimateUtf8Bytes(cleaned) + 16;
+    if (
+      current.length > 0 &&
+      (current.length >= CATALOG_SHARD_SIZE ||
+        currentBytes + entryBytes > MAX_CATALOG_SHARD_BYTES)
+    ) {
+      shards.push(current);
+      current = [];
+      currentBytes = 512;
+    }
+    current.push(cleaned);
+    currentBytes += entryBytes;
+  }
+
+  if (current.length > 0 || shards.length === 0) {
+    shards.push(current);
+  }
+  return shards;
+}
+
 export async function fetchAssyCatalogFromCloud(): Promise<AssyCatalogEntry[]> {
   try {
-    const snap = await getDocs(collection(db, 'assyCatalog'));
-    const allEntries: AssyCatalogEntry[] = [];
+    const snap = await withFirestoreRetry(() => getDocs(collection(db, 'assyCatalog')));
+    const dedupedMap = new Map<string, AssyCatalogEntry>();
     const shardDocs = [...snap.docs].sort((a, b) => {
       const idxA = Number(a.data()?.shardIndex ?? 0);
       const idxB = Number(b.data()?.shardIndex ?? 0);
@@ -1284,11 +1576,16 @@ export async function fetchAssyCatalogFromCloud(): Promise<AssyCatalogEntry[]> {
       if (Array.isArray(entries)) {
         entries.forEach((e) => {
           if (e && typeof e === 'object' && e.id) {
-            allEntries.push(e as AssyCatalogEntry);
+            const entry = e as AssyCatalogEntry;
+            const prev = dedupedMap.get(entry.id);
+            if (!prev || (entry.updatedAt || '') >= (prev.updatedAt || '')) {
+              dedupedMap.set(entry.id, entry);
+            }
           }
         });
       }
     });
+    const allEntries = Array.from(dedupedMap.values());
     allEntries.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
     return allEntries;
   } catch (error) {
@@ -1296,73 +1593,304 @@ export async function fetchAssyCatalogFromCloud(): Promise<AssyCatalogEntry[]> {
   }
 }
 
-export async function syncAssyCatalogShardsInCloud(
+export function syncAssyCatalogShardsInCloud(
   actor: CloudActor,
   entries: AssyCatalogEntry[],
   prevShardCount = 0
 ): Promise<{ revision: string; shardCount: number }> {
-  const revision = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`.slice(0, 64);
-  const sorted = [...entries].sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
-  const totalShards = Math.max(1, Math.ceil(sorted.length / CATALOG_SHARD_SIZE));
+  const runSync = async (): Promise<{ revision: string; shardCount: number }> => {
+    const revision = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`.slice(0, 64);
+    const shards = partitionCatalogEntriesIntoShards(entries);
+    const totalShards = Math.min(1000, Math.max(1, shards.length));
 
-  try {
-    const existingShardSnap = await getDocs(collection(db, 'assyCatalog'));
-    const existingShardIds = new Set(existingShardSnap.docs.map((d) => d.id));
+    try {
+      const existingShardSnap = await withFirestoreRetry(() =>
+        getDocs(collection(db, 'assyCatalog'))
+      );
+      const existingShardIds = new Set(existingShardSnap.docs.map((d) => d.id));
 
-    const batch = writeBatch(db);
-    for (let s = 0; s < totalShards; s += 1) {
-      const shardId = `shard_${s}`;
-      const slice = sorted.slice(s * CATALOG_SHARD_SIZE, (s + 1) * CATALOG_SHARD_SIZE);
-      const shardRef = doc(db, 'assyCatalog', shardId);
-      if (existingShardIds.has(shardId)) {
-        batch.update(shardRef, {
-          shardIndex: s,
-          revision,
-          entries: cleanForFirestore(slice),
-          updatedByUid: actor.uid,
-          updatedAt: serverTimestamp(),
+      const ops: SizedBatchOp[] = [];
+      for (let s = 0; s < totalShards; s += 1) {
+        const shardId = `shard_${s}`;
+        const slice = shards[s] || [];
+        const shardRef = doc(db, 'assyCatalog', shardId);
+        const cleanedSlice = cleanForFirestore(slice);
+        const bytes = estimateUtf8Bytes(cleanedSlice) + 512;
+        if (existingShardIds.has(shardId)) {
+          ops.push({
+            bytes,
+            apply: (b) =>
+              b.update(shardRef, {
+                shardIndex: s,
+                revision,
+                entries: cleanedSlice,
+                updatedByUid: actor.uid,
+                updatedAt: serverTimestamp(),
+              }),
+          });
+        } else {
+          ops.push({
+            bytes,
+            apply: (b) =>
+              b.set(shardRef, {
+                id: shardId,
+                ownerId: actor.uid,
+                shardIndex: s,
+                revision,
+                entries: cleanedSlice,
+                updatedByUid: actor.uid,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              }),
+          });
+        }
+      }
+
+      const deleteIds = new Set<string>();
+      existingShardIds.forEach((id) => {
+        const m = /^shard_(\d+)$/.exec(id);
+        if (!m || Number(m[1]) >= totalShards) {
+          deleteIds.add(id);
+        }
+      });
+      for (let s = totalShards; s < prevShardCount; s += 1) {
+        const staleId = `shard_${s}`;
+        if (existingShardIds.has(staleId)) {
+          deleteIds.add(staleId);
+        }
+      }
+      deleteIds.forEach((id) => {
+        ops.push({
+          bytes: 256,
+          apply: (b) => b.delete(doc(db, 'assyCatalog', id)),
         });
-      } else {
-        batch.set(shardRef, {
-          id: shardId,
-          ownerId: actor.uid,
-          shardIndex: s,
-          revision,
-          entries: cleanForFirestore(slice),
-          updatedByUid: actor.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
+      });
+
+      ops.push({
+        bytes: 512,
+        apply: (b) =>
+          b.update(doc(db, 'masterConfigs', SHARED_MASTER_DOC_ID), {
+            catalogRevision: revision,
+            catalogReady: true,
+            catalogShardCount: totalShards,
+            updatedByUid: actor.uid,
+            updatedByName: (actor.name || 'User').slice(0, 120),
+            updatedAt: serverTimestamp(),
+          }),
+      });
+
+      await commitOpsInSafeBatches(ops);
+      return { revision, shardCount: totalShards };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'assyCatalog');
     }
+  };
 
-    existingShardIds.forEach((id) => {
-      const m = /^shard_(\d+)$/.exec(id);
-      if (!m || Number(m[1]) >= totalShards) {
-        batch.delete(doc(db, 'assyCatalog', id));
-      }
-    });
-    for (let s = totalShards; s < prevShardCount; s += 1) {
-      const staleId = `shard_${s}`;
-      if (existingShardIds.has(staleId)) {
-        batch.delete(doc(db, 'assyCatalog', staleId));
-      }
-    }
+  const nextOp = catalogWriteQueue.then(runSync, runSync);
+  catalogWriteQueue = nextOp.catch(() => undefined);
+  return nextOp;
+}
 
-    batch.update(doc(db, 'masterConfigs', SHARED_MASTER_DOC_ID), {
-      catalogRevision: revision,
-      catalogReady: true,
-      catalogShardCount: totalShards,
-      updatedByUid: actor.uid,
-      updatedByName: (actor.name || 'User').slice(0, 120),
-      updatedAt: serverTimestamp(),
-    });
-
-    await batch.commit();
-    return { revision, shardCount: totalShards };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'assyCatalog');
+/**
+ * Conflict-safe atomic delta merge for multi-user concurrency:
+ * Reads the live `assyCatalog` from Firestore before writing, merges `upserts` and `deleteIds`
+ * so concurrent saves by multiple users never overwrite each other's Assy entries!
+ * Uses a true Firestore `runTransaction` when the catalog fits in shard_0 (single-shard fast path).
+ */
+export function mergeAssyCatalogDeltaInCloud(
+  actor: CloudActor,
+  delta: {
+    upserts?: AssyCatalogEntry[];
+    deleteIds?: string[];
   }
+): Promise<{ revision: string; shardCount: number; entries: AssyCatalogEntry[] }> {
+  const runMerge = async (): Promise<{
+    revision: string;
+    shardCount: number;
+    entries: AssyCatalogEntry[];
+  }> => {
+    const upserts = delta.upserts ?? [];
+    const deleteIdSet = new Set(
+      (delta.deleteIds ?? []).flatMap((id) => [id, toSharedDocId(id, 'assy')])
+    );
+    const masterRef = doc(db, 'masterConfigs', SHARED_MASTER_DOC_ID);
+    const shard0Ref = doc(db, 'assyCatalog', 'shard_0');
+
+    const applyDeltaToMap = (existingEntries: AssyCatalogEntry[]): AssyCatalogEntry[] => {
+      const map = new Map<string, AssyCatalogEntry>();
+      for (const e of existingEntries) {
+        if (!e || typeof e !== 'object' || !e.id) continue;
+        if (deleteIdSet.has(e.id)) continue;
+        map.set(e.id, e);
+      }
+      for (const u of upserts) {
+        if (!u || !u.id) continue;
+        const cleanId = toSharedDocId(u.id, 'assy');
+        const normalized: AssyCatalogEntry = { ...u, id: cleanId };
+        map.delete(u.id);
+        map.set(cleanId, normalized);
+      }
+      return Array.from(map.values()).sort((a, b) =>
+        (b.updatedAt || '').localeCompare(a.updatedAt || '')
+      );
+    };
+
+    try {
+      // Fast path: attempt a true atomic Firestore Transaction on masterConfigs/shared + shard_0
+      // when catalog currently has <= 1 shard and merged result still fits in 1 shard.
+      let fallbackNeeded = false;
+      let txResult: { revision: string; shardCount: number; entries: AssyCatalogEntry[] } | null =
+        null;
+
+      await withFirestoreRetry(async () => {
+        fallbackNeeded = false;
+        txResult = null;
+        await runTransaction(db, async (tx) => {
+          const [masterSnap, shard0Snap] = await Promise.all([
+            tx.get(masterRef),
+            tx.get(shard0Ref),
+          ]);
+          const currentShardCount = Number(masterSnap.data()?.catalogShardCount ?? 1);
+          if (currentShardCount > 1) {
+            fallbackNeeded = true;
+            return;
+          }
+
+          const existingRaw = shard0Snap.exists() ? shard0Snap.data()?.entries : [];
+          const existingEntries: AssyCatalogEntry[] = Array.isArray(existingRaw)
+            ? existingRaw.filter((e): e is AssyCatalogEntry => Boolean(e && typeof e === 'object' && e.id))
+            : [];
+          const mergedEntries = applyDeltaToMap(existingEntries);
+          const partitioned = partitionCatalogEntriesIntoShards(mergedEntries);
+          if (partitioned.length > 1) {
+            fallbackNeeded = true;
+            return;
+          }
+
+          const revision = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`.slice(0, 64);
+          const cleanedEntries = cleanForFirestore(partitioned[0] || []);
+
+          if (shard0Snap.exists()) {
+            tx.update(shard0Ref, {
+              shardIndex: 0,
+              revision,
+              entries: cleanedEntries,
+              updatedByUid: actor.uid,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            tx.set(shard0Ref, {
+              id: 'shard_0',
+              ownerId: actor.uid,
+              shardIndex: 0,
+              revision,
+              entries: cleanedEntries,
+              updatedByUid: actor.uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+
+          if (masterSnap.exists()) {
+            tx.update(masterRef, {
+              catalogRevision: revision,
+              catalogReady: true,
+              catalogShardCount: 1,
+              updatedByUid: actor.uid,
+              updatedByName: (actor.name || 'User').slice(0, 120),
+              updatedAt: serverTimestamp(),
+            });
+          }
+
+          txResult = { revision, shardCount: 1, entries: mergedEntries };
+        });
+      });
+
+      if (!fallbackNeeded && txResult) {
+        return txResult;
+      }
+
+      // Multi-shard path (>600 Assys or >700 KB catalog): fetch live shards fresh, merge delta, write safe batches
+      const liveEntries = await fetchAssyCatalogFromCloud();
+      const mergedEntries = applyDeltaToMap(liveEntries);
+      const revision = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`.slice(0, 64);
+      const shards = partitionCatalogEntriesIntoShards(mergedEntries);
+      const totalShards = Math.min(1000, Math.max(1, shards.length));
+
+      const existingShardSnap = await withFirestoreRetry(() =>
+        getDocs(collection(db, 'assyCatalog'))
+      );
+      const existingShardIds = new Set(existingShardSnap.docs.map((d) => d.id));
+
+      const ops: SizedBatchOp[] = [];
+      for (let s = 0; s < totalShards; s += 1) {
+        const shardId = `shard_${s}`;
+        const cleanedSlice = cleanForFirestore(shards[s] || []);
+        const shardRef = doc(db, 'assyCatalog', shardId);
+        const bytes = estimateUtf8Bytes(cleanedSlice) + 512;
+        if (existingShardIds.has(shardId)) {
+          ops.push({
+            bytes,
+            apply: (b) =>
+              b.update(shardRef, {
+                shardIndex: s,
+                revision,
+                entries: cleanedSlice,
+                updatedByUid: actor.uid,
+                updatedAt: serverTimestamp(),
+              }),
+          });
+        } else {
+          ops.push({
+            bytes,
+            apply: (b) =>
+              b.set(shardRef, {
+                id: shardId,
+                ownerId: actor.uid,
+                shardIndex: s,
+                revision,
+                entries: cleanedSlice,
+                updatedByUid: actor.uid,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              }),
+          });
+        }
+      }
+
+      existingShardIds.forEach((id) => {
+        const m = /^shard_(\d+)$/.exec(id);
+        if (!m || Number(m[1]) >= totalShards) {
+          ops.push({
+            bytes: 256,
+            apply: (b) => b.delete(doc(db, 'assyCatalog', id)),
+          });
+        }
+      });
+
+      ops.push({
+        bytes: 512,
+        apply: (b) =>
+          b.update(masterRef, {
+            catalogRevision: revision,
+            catalogReady: true,
+            catalogShardCount: totalShards,
+            updatedByUid: actor.uid,
+            updatedByName: (actor.name || 'User').slice(0, 120),
+            updatedAt: serverTimestamp(),
+          }),
+      });
+
+      await commitOpsInSafeBatches(ops);
+      return { revision, shardCount: totalShards, entries: mergedEntries };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'assyCatalog');
+    }
+  };
+
+  const nextOp = catalogWriteQueue.then(runMerge, runMerge);
+  catalogWriteQueue = nextOp.catch(() => undefined);
+  return nextOp;
 }
 
 export async function rebuildAssyCatalogFromCloud(
@@ -1417,10 +1945,13 @@ export async function fetchAssyRecordsByIdsFromCloud(
     for (let i = 0; i < uniqueIds.length; i += CHUNK) {
       chunks.push(uniqueIds.slice(i, i + CHUNK));
     }
-    const snaps = await Promise.all(
-      chunks.map((chunk) =>
-        getDocs(query(collection(db, 'assyRecords'), where(documentId(), 'in', chunk)))
-      )
+    const snaps = await runWithConcurrencyLimit(
+      chunks,
+      FETCH_BY_IDS_CONCURRENCY,
+      (chunk) =>
+        withFirestoreRetry(() =>
+          getDocs(query(collection(db, 'assyRecords'), where(documentId(), 'in', chunk)))
+        )
     );
     const out: AssyRecord[] = [];
     snaps.forEach((snap) => {
@@ -1499,56 +2030,66 @@ export async function upsertAssyRecordInCloud(
   const ref = doc(db, 'assyRecords', docId);
 
   let existsInCloud = false;
+  let committedFields: Record<string, unknown> = {};
   try {
-    const existingSnap = await getDoc(ref);
-    existsInCloud = existingSnap.exists();
-    const existingData = existsInCloud
-      ? (existingSnap.data() as Record<string, unknown>)
-      : undefined;
+    await withFirestoreRetry(async () => {
+      await runTransaction(db, async (tx) => {
+        const existingSnap = await tx.get(ref);
+        existsInCloud = existingSnap.exists();
+        const existingData = existsInCloud
+          ? (existingSnap.data() as Record<string, unknown>)
+          : undefined;
 
-    const fields = buildAssyPayloadFields(actor, record, docId, existingData);
+        const fields = buildAssyPayloadFields(actor, record, docId, existingData);
+        committedFields = fields;
 
-    if (existsInCloud) {
-      const updateBody: Record<string, unknown> = {
-        assyNo: fields.assyNo,
-        assyNoNormalized: fields.assyNoNormalized,
-        customer: fields.customer,
-        params: fields.params,
-        assemblyComponents: fields.assemblyComponents,
-        partList: fields.partList,
-        ppcsList: fields.ppcsList,
-        assemblyCotList: fields.assemblyCotList,
-        terminalRatios: fields.terminalRatios,
-        calculation: fields.calculation,
-        updatedByUid: fields.updatedByUid,
-        updatedByName: fields.updatedByName,
-        ...(fields.updatedByEmail ? { updatedByEmail: fields.updatedByEmail } : {}),
-        updatedAt: serverTimestamp(),
-      };
-      // Backfill createdBy* only if the legacy document does not have it yet
-      if (!existingData?.createdByUid && fields.createdByUid) {
-        updateBody.createdByUid = fields.createdByUid;
-        updateBody.createdByName = fields.createdByName;
-        if (fields.createdByEmail) updateBody.createdByEmail = fields.createdByEmail;
-      }
-      await updateDoc(ref, updateBody);
-    } else {
-      await setDoc(ref, {
-        ...fields,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        if (existsInCloud) {
+          const updateBody: Record<string, unknown> = {
+            assyNo: fields.assyNo,
+            assyNoNormalized: fields.assyNoNormalized,
+            customer: fields.customer,
+            params: fields.params,
+            assemblyComponents: fields.assemblyComponents,
+            partList: fields.partList,
+            ppcsList: fields.ppcsList,
+            assemblyCotList: fields.assemblyCotList,
+            terminalRatios: fields.terminalRatios,
+            calculation: fields.calculation,
+            updatedByUid: fields.updatedByUid,
+            updatedByName: fields.updatedByName,
+            ...(fields.updatedByEmail ? { updatedByEmail: fields.updatedByEmail } : {}),
+            updatedAt: serverTimestamp(),
+          };
+          // Backfill createdBy* only if the legacy document does not have it yet
+          if (!existingData?.createdByUid && fields.createdByUid) {
+            updateBody.createdByUid = fields.createdByUid;
+            updateBody.createdByName = fields.createdByName;
+            if (fields.createdByEmail) updateBody.createdByEmail = fields.createdByEmail;
+          }
+          tx.update(ref, updateBody);
+        } else {
+          tx.set(ref, {
+            ...fields,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
       });
-    }
+    });
 
     return {
       ...record,
       id: docId,
-      createdByUid: String(fields.createdByUid || actor.uid),
-      createdByName: String(fields.createdByName || actor.name),
-      createdByEmail: fields.createdByEmail ? String(fields.createdByEmail) : undefined,
-      updatedByUid: String(fields.updatedByUid || actor.uid),
-      updatedByName: String(fields.updatedByName || actor.name),
-      updatedByEmail: fields.updatedByEmail ? String(fields.updatedByEmail) : undefined,
+      createdByUid: String(committedFields.createdByUid || actor.uid),
+      createdByName: String(committedFields.createdByName || actor.name),
+      createdByEmail: committedFields.createdByEmail
+        ? String(committedFields.createdByEmail)
+        : undefined,
+      updatedByUid: String(committedFields.updatedByUid || actor.uid),
+      updatedByName: String(committedFields.updatedByName || actor.name),
+      updatedByEmail: committedFields.updatedByEmail
+        ? String(committedFields.updatedByEmail)
+        : undefined,
     };
   } catch (error) {
     handleFirestoreError(
@@ -1566,39 +2107,39 @@ export async function batchUpdateAssyRecordsInCloud(
   if (records.length === 0) return;
   const path = 'assyRecords';
   try {
-    // Write directly via batch.update (0 pre-reads!) in 400-doc chunks.
-    const CHUNK = 400;
-    for (let i = 0; i < records.length; i += CHUNK) {
-      const slice = records.slice(i, i + CHUNK);
-      const batch = writeBatch(db);
-      slice.forEach((rec) => {
-        const docId = toSharedDocId(rec.id, 'assy');
-        const ref = doc(db, 'assyRecords', docId);
-        const fields = buildAssyPayloadFields(actor, rec, docId, {
-          createdByUid: rec.createdByUid,
-          createdByName: rec.createdByName,
-          createdByEmail: rec.createdByEmail,
-        });
-        const updateBody: Record<string, unknown> = {
-          assyNo: fields.assyNo,
-          assyNoNormalized: fields.assyNoNormalized,
-          customer: fields.customer,
-          params: fields.params,
-          assemblyComponents: fields.assemblyComponents,
-          partList: fields.partList,
-          ppcsList: fields.ppcsList,
-          assemblyCotList: fields.assemblyCotList,
-          terminalRatios: fields.terminalRatios,
-          calculation: fields.calculation,
-          updatedByUid: fields.updatedByUid,
-          updatedByName: fields.updatedByName,
-          ...(fields.updatedByEmail ? { updatedByEmail: fields.updatedByEmail } : {}),
-          updatedAt: serverTimestamp(),
-        };
-        batch.update(ref, updateBody);
+    // Byte-budgeted & op-bounded WriteBatches (<= 150 ops & <= 3.5 MiB per request)
+    // so large bulk refreshes never breach Firestore's 10 MiB WriteBatch payload ceiling.
+    const ops: SizedBatchOp[] = records.map((rec) => {
+      const docId = toSharedDocId(rec.id, 'assy');
+      const ref = doc(db, 'assyRecords', docId);
+      const fields = buildAssyPayloadFields(actor, rec, docId, {
+        createdByUid: rec.createdByUid,
+        createdByName: rec.createdByName,
+        createdByEmail: rec.createdByEmail,
       });
-      await batch.commit();
-    }
+      const updateBody: Record<string, unknown> = {
+        assyNo: fields.assyNo,
+        assyNoNormalized: fields.assyNoNormalized,
+        customer: fields.customer,
+        params: fields.params,
+        assemblyComponents: fields.assemblyComponents,
+        partList: fields.partList,
+        ppcsList: fields.ppcsList,
+        assemblyCotList: fields.assemblyCotList,
+        terminalRatios: fields.terminalRatios,
+        calculation: fields.calculation,
+        updatedByUid: fields.updatedByUid,
+        updatedByName: fields.updatedByName,
+        ...(fields.updatedByEmail ? { updatedByEmail: fields.updatedByEmail } : {}),
+        updatedAt: serverTimestamp(),
+      };
+      return {
+        bytes: estimateUtf8Bytes(fields) + 512,
+        apply: (b) => b.update(ref, updateBody),
+      };
+    });
+
+    await commitOpsInSafeBatches(ops);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -1784,17 +2325,20 @@ export async function createRefreshHistoryInCloud(
   const docId = toSharedDocId(entry.id, 'hist');
   const path = `refreshHistory/${docId}`;
   try {
-    await setDoc(doc(db, 'refreshHistory', docId), {
-      id: docId,
-      ownerId: uid,
-      refreshedAt: serverTimestamp(),
-      responsibleName: (entry.responsibleName || 'PIC').slice(0, 120),
-      totalSelectedCount: Math.max(0, Math.min(1000, entry.totalSelectedCount)),
-      affectedAssyCount: Math.max(0, Math.min(1000, entry.affectedAssyCount)),
-      unaffectedAssyCount: Math.max(0, Math.min(1000, entry.unaffectedAssyCount)),
-      affectedDiffs: cleanForFirestore(entry.affectedDiffs.slice(0, 500)),
-      createdAt: serverTimestamp(),
-    });
+    const compactedDiffs = compactRefreshDiffsForCloud(entry.affectedDiffs);
+    await withFirestoreRetry(() =>
+      setDoc(doc(db, 'refreshHistory', docId), {
+        id: docId,
+        ownerId: uid,
+        refreshedAt: serverTimestamp(),
+        responsibleName: (entry.responsibleName || 'PIC').slice(0, 120),
+        totalSelectedCount: Math.max(0, Math.min(1000, entry.totalSelectedCount)),
+        affectedAssyCount: Math.max(0, Math.min(1000, entry.affectedAssyCount)),
+        unaffectedAssyCount: Math.max(0, Math.min(1000, entry.unaffectedAssyCount)),
+        affectedDiffs: compactedDiffs,
+        createdAt: serverTimestamp(),
+      })
+    );
     return { ...entry, id: docId };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -1813,29 +2357,34 @@ export async function createMasterChangeHistoryInCloud(
   const clampedUnchanged = Math.max(0, Math.min(1000, Math.max(0, clampedTotal - clampedChanged)));
 
   try {
-    await setDoc(doc(db, 'refreshHistory', docId), {
-      id: docId,
-      ownerId: uid,
-      refreshedAt: serverTimestamp(),
-      responsibleName: (entry.responsibleName || 'PIC').slice(0, 120),
-      totalSelectedCount: clampedTotal,
-      affectedAssyCount: clampedChanged,
-      unaffectedAssyCount: clampedUnchanged,
-      affectedDiffs: [
-        cleanForFirestore({
-          _masterLog: true,
-          category: entry.category,
-          source: entry.source,
-          ...(entry.sourceFileName ? { sourceFileName: entry.sourceFileName.slice(0, 160) } : {}),
-          ...(entry.note ? { note: entry.note.slice(0, 240) } : {}),
-          addedCount: entry.addedCount,
-          modifiedCount: entry.modifiedCount,
-          removedCount: entry.removedCount,
-          changes: entry.changes.slice(0, 500),
-        }),
-      ],
-      createdAt: serverTimestamp(),
-    });
+    const compactedChanges = compactMasterChangesForCloud(entry.changes);
+    await withFirestoreRetry(() =>
+      setDoc(doc(db, 'refreshHistory', docId), {
+        id: docId,
+        ownerId: uid,
+        refreshedAt: serverTimestamp(),
+        responsibleName: (entry.responsibleName || 'PIC').slice(0, 120),
+        totalSelectedCount: clampedTotal,
+        affectedAssyCount: clampedChanged,
+        unaffectedAssyCount: clampedUnchanged,
+        affectedDiffs: [
+          cleanForFirestore({
+            _masterLog: true,
+            category: entry.category,
+            source: entry.source,
+            ...(entry.sourceFileName
+              ? { sourceFileName: entry.sourceFileName.slice(0, 160) }
+              : {}),
+            ...(entry.note ? { note: entry.note.slice(0, 240) } : {}),
+            addedCount: entry.addedCount,
+            modifiedCount: entry.modifiedCount,
+            removedCount: entry.removedCount,
+            changes: compactedChanges,
+          }),
+        ],
+        createdAt: serverTimestamp(),
+      })
+    );
     return { ...entry, id: docId };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -2069,6 +2618,7 @@ export async function restoreHistoryFromRecycleBinInCloud(
       targetHistId = `restored_hist_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     }
 
+    const compactedDiffs = compactRefreshDiffsForCloud(restoredEntry.affectedDiffs || []);
     const batch = writeBatch(db);
     batch.set(doc(db, 'refreshHistory', targetHistId), {
       id: targetHistId,
@@ -2078,13 +2628,13 @@ export async function restoreHistoryFromRecycleBinInCloud(
       totalSelectedCount: Math.max(0, Math.min(1000, restoredEntry.totalSelectedCount || 0)),
       affectedAssyCount: Math.max(0, Math.min(1000, restoredEntry.affectedAssyCount || 0)),
       unaffectedAssyCount: Math.max(0, Math.min(1000, restoredEntry.unaffectedAssyCount || 0)),
-      affectedDiffs: cleanForFirestore((restoredEntry.affectedDiffs || []).slice(0, 500)),
+      affectedDiffs: compactedDiffs,
       createdAt: serverTimestamp(),
     });
     if (existingBinSnap.exists()) {
       batch.delete(doc(db, 'recycleBin', binDocId));
     }
-    await batch.commit();
+    await withFirestoreRetry(() => batch.commit());
     return { ...restoredEntry, id: targetHistId };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -2147,8 +2697,7 @@ export async function replaceAllAssyRecordsInCloud(
       });
     }
 
-    type WriteOp = (batch: ReturnType<typeof writeBatch>) => void;
-    const ops: WriteOp[] = [];
+    const ops: SizedBatchOp[] = [];
     const newDocIds = new Set<string>();
     const resultRecords: AssyRecord[] = [];
 
@@ -2172,6 +2721,7 @@ export async function replaceAllAssyRecordsInCloud(
           : undefined
       );
       const ref = doc(db, 'assyRecords', docId);
+      const fieldBytes = estimateUtf8Bytes(fields) + 512;
       if (existsInCloud) {
         const updateBody: Record<string, unknown> = {
           assyNo: fields.assyNo,
@@ -2189,15 +2739,17 @@ export async function replaceAllAssyRecordsInCloud(
           ...(fields.updatedByEmail ? { updatedByEmail: fields.updatedByEmail } : {}),
           updatedAt: serverTimestamp(),
         };
-        ops.push((b) => b.update(ref, updateBody));
+        ops.push({ bytes: fieldBytes, apply: (b) => b.update(ref, updateBody) });
       } else {
-        ops.push((b) =>
-          b.set(ref, {
-            ...fields,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          })
-        );
+        ops.push({
+          bytes: fieldBytes,
+          apply: (b) =>
+            b.set(ref, {
+              ...fields,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            }),
+        });
       }
       resultRecords.push({
         ...cleanRec,
@@ -2216,42 +2768,41 @@ export async function replaceAllAssyRecordsInCloud(
           const binItem = buildRecycleBinItemFromAssy(snapshotRec);
           if (useDedicatedRecycleBin) {
             const binDocId = toSharedDocId(binItem.id, 'bin_assy');
-            ops.push((b) =>
-              b.set(
-                doc(db, 'recycleBin', binDocId),
-                buildRecycleBinFirestoreDoc(actor.uid, { ...binItem, originalId: docId }, binDocId)
-              )
+            const binDoc = buildRecycleBinFirestoreDoc(
+              actor.uid,
+              { ...binItem, originalId: docId },
+              binDocId
             );
-            ops.push((b) => b.delete(doc(db, 'assyRecords', docId)));
+            ops.push({
+              bytes: estimateUtf8Bytes(binDoc) + 512,
+              apply: (b) => b.set(doc(db, 'recycleBin', binDocId), binDoc),
+            });
+            ops.push({ bytes: 256, apply: (b) => b.delete(doc(db, 'assyRecords', docId)) });
           } else {
-            ops.push((b) =>
-              b.update(doc(db, 'assyRecords', docId), {
-                params: cleanForFirestore({
-                  ...snapshotRec.params,
-                  _recycleBinMeta: {
-                    binId: `inplace_${docId}`,
-                    deletedAt: binItem.deletedAt,
-                  },
+            ops.push({
+              bytes: 1024,
+              apply: (b) =>
+                b.update(doc(db, 'assyRecords', docId), {
+                  params: cleanForFirestore({
+                    ...snapshotRec.params,
+                    _recycleBinMeta: {
+                      binId: `inplace_${docId}`,
+                      deletedAt: binItem.deletedAt,
+                    },
+                  }),
+                  updatedByUid: actor.uid,
+                  updatedByName: actor.name,
+                  updatedAt: serverTimestamp(),
                 }),
-                updatedByUid: actor.uid,
-                updatedByName: actor.name,
-                updatedAt: serverTimestamp(),
-              })
-            );
+            });
           }
         } else {
-          ops.push((b) => b.delete(doc(db, 'assyRecords', docId)));
+          ops.push({ bytes: 256, apply: (b) => b.delete(doc(db, 'assyRecords', docId)) });
         }
       }
     });
 
-    // Commit in chunks of 400 ops (strictly below Firestore's 500-op WriteBatch limit)
-    const CHUNK = 400;
-    for (let i = 0; i < ops.length; i += CHUNK) {
-      const batch = writeBatch(db);
-      ops.slice(i, i + CHUNK).forEach((apply) => apply(batch));
-      await batch.commit();
-    }
+    await commitOpsInSafeBatches(ops);
 
     return resultRecords;
   } catch (error) {

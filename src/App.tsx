@@ -66,6 +66,7 @@ import {
   initializeCloudWorkspace,
   isOfflineOrNetworkError,
   isRecycleBinPermissionError,
+  mergeAssyCatalogDeltaInCloud,
   moveAssyRecordToRecycleBinInCloud,
   moveManyRefreshHistoryToRecycleBinInCloud,
   moveRefreshHistoryToRecycleBinInCloud,
@@ -103,6 +104,7 @@ import {
   StdDatabase,
   UiLang,
 } from './types/umh';
+import { validateAndSanitizeAssyPayloads } from './utils/excelParser';
 import { computeAssyManualEditDiff, createMasterChangeEntry } from './utils/masterDiffEngine';
 import { PdfLayoutMode } from './utils/pdfExporter';
 import {
@@ -312,6 +314,16 @@ export default function App() {
     setFatalCloudError(err instanceof Error ? err : new Error(msg));
   }, []);
 
+  const pendingCatalogCfgRef = useRef<{
+    catalogReady?: boolean;
+    catalogRevision?: string;
+    catalogShardCount?: number;
+    stdDb: StdDatabase;
+    autoCutList: AutoCutItem[];
+    feederList: FeederItem[];
+  } | null>(null);
+  const inFlightAssyFetchRef = useRef<Map<string, Promise<AssyRecord | null>>>(new Map());
+
   const syncCatalogFromRevision = useCallback(
     async (cfg: {
       catalogReady?: boolean;
@@ -321,10 +333,14 @@ export default function App() {
       autoCutList: AutoCutItem[];
       feederList: FeederItem[];
     }) => {
-      if (catalogSyncInFlightRef.current) return;
       const rev = cfg.catalogRevision || '';
-
       if (cfg.catalogReady && rev && loadedCatalogRevisionRef.current === rev) {
+        return;
+      }
+
+      if (catalogSyncInFlightRef.current) {
+        // Queue latest revision so remote updates arriving mid-sync are never dropped or overlapped
+        pendingCatalogCfgRef.current = cfg;
         return;
       }
 
@@ -340,9 +356,18 @@ export default function App() {
             return;
           }
 
+          // Anti-thundering-herd jitter when reacting to a live remote revision bump while already loaded
+          if (loadedCatalogRevisionRef.current) {
+            const jitterMs = 120 + Math.floor(Math.random() * 360);
+            await new Promise((resolve) => setTimeout(resolve, jitterMs));
+            if (loadedCatalogRevisionRef.current === rev) return;
+          }
+
           const cloudEntries = await fetchAssyCatalogFromCloud();
           setCloudCatalogEntries(cloudEntries);
-          setCloudCatalogShardCount(cfg.catalogShardCount ?? Math.max(1, Math.ceil(cloudEntries.length / 900)));
+          setCloudCatalogShardCount(
+            cfg.catalogShardCount ?? Math.max(1, Math.ceil(cloudEntries.length / 600))
+          );
           loadedCatalogRevisionRef.current = rev;
           await saveCloudCatalogCache(rev, cloudEntries);
           return;
@@ -367,6 +392,13 @@ export default function App() {
       } finally {
         catalogSyncInFlightRef.current = false;
         setIsLoadingAssyPage(false);
+        const queued = pendingCatalogCfgRef.current;
+        if (queued) {
+          pendingCatalogCfgRef.current = null;
+          if (!queued.catalogReady || queued.catalogRevision !== loadedCatalogRevisionRef.current) {
+            void syncCatalogFromRevision(queued);
+          }
+        }
       }
     },
     [authUser, handleCloudMutationError]
@@ -743,7 +775,63 @@ export default function App() {
     [cloudActor, handleCloudMutationError, isCloudActive]
   );
 
-  // Lazy per-ID hydration using IndexedDB detail cache first (0 reads if cached & fresh)
+  // Conflict-free atomic delta catalog sync for concurrent multi-user edits/deletes/refreshes
+  const applyCatalogDeltaMutation = useCallback(
+    async (delta: {
+      upserts?: AssyCatalogEntry[];
+      deleteIds?: string[];
+    }): Promise<AssyCatalogEntry[]> => {
+      const upserts = delta.upserts ?? [];
+      const deleteIdSet = new Set(
+        (delta.deleteIds ?? []).flatMap((id) => [id, toSharedDocId(id, 'assy')])
+      );
+
+      // Optimistic local merge for instant UI feedback
+      const prev = localSnapshotRef.current.cloudCatalogEntries;
+      const optimisticMap = new Map<string, AssyCatalogEntry>();
+      prev.forEach((e) => {
+        if (!deleteIdSet.has(e.id)) optimisticMap.set(e.id, e);
+      });
+      upserts.forEach((u) => {
+        const cleanId = toSharedDocId(u.id, 'assy');
+        optimisticMap.delete(u.id);
+        optimisticMap.set(cleanId, { ...u, id: cleanId });
+      });
+      const optimisticNext = Array.from(optimisticMap.values()).sort((a, b) =>
+        (b.updatedAt || '').localeCompare(a.updatedAt || '')
+      );
+
+      localSnapshotRef.current.cloudCatalogEntries = optimisticNext;
+      setCloudCatalogEntries(optimisticNext);
+
+      const maxPage = Math.max(0, Math.ceil(optimisticNext.length / ASSY_PAGE_SIZE) - 1);
+      if (localSnapshotRef.current.pageIndex > maxPage) {
+        setPageIndex(maxPage);
+      }
+
+      if (isCloudActive && cloudActor) {
+        try {
+          const { revision, shardCount, entries: serverMerged } = await mergeAssyCatalogDeltaInCloud(
+            cloudActor,
+            delta
+          );
+          loadedCatalogRevisionRef.current = revision;
+          localSnapshotRef.current.cloudCatalogEntries = serverMerged;
+          localSnapshotRef.current.cloudCatalogShardCount = shardCount;
+          setCloudCatalogEntries(serverMerged);
+          setCloudCatalogShardCount(shardCount);
+          await saveCloudCatalogCache(revision, serverMerged);
+          return serverMerged;
+        } catch (err) {
+          handleCloudMutationError(err);
+        }
+      }
+      return optimisticNext;
+    },
+    [cloudActor, handleCloudMutationError, isCloudActive]
+  );
+
+  // Lazy per-ID hydration using IndexedDB detail cache first + in-flight request deduplication
   const ensureFullAssyRecords = useCallback(
     async (records: AssyRecord[]): Promise<AssyRecord[]> => {
       if (!isCloudActive || records.length === 0) {
@@ -762,6 +850,7 @@ export default function App() {
       const cacheMap = await loadCloudDetailCacheMap();
       const resolvedMap = new Map<string, AssyRecord>();
       const missingIds: string[] = [];
+      const awaitingInFlight: { id: string; promise: Promise<AssyRecord | null> }[] = [];
 
       needHydration.forEach((stub) => {
         const docId = toSharedDocId(stub.id, 'assy');
@@ -770,14 +859,29 @@ export default function App() {
           resolvedMap.set(stub.id, cached);
           resolvedMap.set(docId, cached);
         } else {
-          missingIds.push(docId);
+          const existingReq = inFlightAssyFetchRef.current.get(docId);
+          if (existingReq) {
+            awaitingInFlight.push({ id: docId, promise: existingReq });
+          } else {
+            missingIds.push(docId);
+          }
         }
       });
+
+      if (awaitingInFlight.length > 0) {
+        const waited = await Promise.all(awaitingInFlight.map((item) => item.promise));
+        waited.forEach((rec, idx) => {
+          if (rec) {
+            resolvedMap.set(rec.id, rec);
+            resolvedMap.set(awaitingInFlight[idx].id, rec);
+          }
+        });
+      }
 
       if (missingIds.length > 0) {
         const uniqueMissing = Array.from(new Set(missingIds));
         let fetched: AssyRecord[] = [];
-        // Only do a collection scan when almost the entire large DB is missing from local IDB
+        // Only do a paginated collection scan when almost the entire large DB is missing from local IDB
         if (
           uniqueMissing.length > 200 &&
           snap.cloudCatalogEntries.length > 0 &&
@@ -789,12 +893,17 @@ export default function App() {
             snap.feederList
           );
         } else if (uniqueMissing.length === 1) {
-          const single = await fetchAssyRecordByIdFromCloud(
-            uniqueMissing[0],
+          const targetId = uniqueMissing[0];
+          const singlePromise = fetchAssyRecordByIdFromCloud(
+            targetId,
             snap.stdDb,
             snap.autoCutList,
             snap.feederList
-          );
+          ).finally(() => {
+            inFlightAssyFetchRef.current.delete(targetId);
+          });
+          inFlightAssyFetchRef.current.set(targetId, singlePromise);
+          const single = await singlePromise;
           if (single) fetched = [single];
         } else {
           fetched = await fetchAssyRecordsByIdsFromCloud(
@@ -973,15 +1082,9 @@ export default function App() {
     if (isCloudActive && authUser && cloudActor) {
       if (updatedList.length > 0) {
         void putCloudDetailCacheRecords(updatedList);
-        const updatedEntryMap = new Map(
-          updatedList.map((r) => [toSharedDocId(r.id, 'assy'), assyRecordToCatalogEntry(r)])
-        );
+        const updatedEntries = updatedList.map((r) => assyRecordToCatalogEntry(r));
         void batchUpdateAssyRecordsInCloud(cloudActor, updatedList)
-          .then(() =>
-            applyCatalogMutation((prev) =>
-              prev.map((e) => updatedEntryMap.get(e.id) ?? e)
-            )
-          )
+          .then(() => applyCatalogDeltaMutation({ upserts: updatedEntries }))
           .catch(handleCloudMutationError);
       }
       void createRefreshHistoryInCloud(authUser.uid, stampedEntry).catch(
@@ -1202,16 +1305,7 @@ export default function App() {
         committedRecord = await upsertAssyRecordInCloud(cloudActor, stampedRecord);
         await putCloudDetailCacheRecords([committedRecord]);
         const newEntry = assyRecordToCatalogEntry(committedRecord);
-        await applyCatalogMutation((prev) => {
-          const exists = prev.some(
-            (e) => e.id === committedRecord.id || e.id === finalRecord.id
-          );
-          return exists
-            ? prev.map((e) =>
-                e.id === committedRecord.id || e.id === finalRecord.id ? newEntry : e
-              )
-            : [newEntry, ...prev];
-        });
+        await applyCatalogDeltaMutation({ upserts: [newEntry] });
         if (!originalRecord) {
           setPageIndex(0);
         }
@@ -1321,11 +1415,7 @@ export default function App() {
         scopedBinItem,
         useDedicatedCloudBin
       )
-        .then(() =>
-          applyCatalogMutation((prev) =>
-            prev.filter((e) => e.id !== id && e.id !== sharedId)
-          )
-        )
+        .then(() => applyCatalogDeltaMutation({ deleteIds: [id, sharedId] }))
         .catch(handleCloudMutationError);
     }
   };
@@ -1391,10 +1481,7 @@ export default function App() {
           .then(async (saved) => {
             await putCloudDetailCacheRecords([saved]);
             const entry = assyRecordToCatalogEntry(saved);
-            await applyCatalogMutation((prev) => [
-              entry,
-              ...prev.filter((e) => e.id !== entry.id),
-            ]);
+            await applyCatalogDeltaMutation({ upserts: [entry] });
             setPageIndex(0);
           })
           .catch(handleCloudMutationError);
@@ -1525,7 +1612,13 @@ export default function App() {
     }
   };
 
-  const handleImportJson = async (payloads: AssyInputPayload[]) => {
+  const handleImportJson = async (rawPayloads: AssyInputPayload[]) => {
+    const { payloads, skippedCount } = validateAndSanitizeAssyPayloads(rawPayloads);
+    if (payloads.length === 0) {
+      showToast('File JSON tidak berisi data Assy yang valid. Restore dibatalkan.', 'warning');
+      return;
+    }
+
     const recalculated: AssyRecord[] = payloads.map((p) => ({
       ...p,
       id: isCloudActive ? toSharedDocId(p.id, 'assy') : p.id,
@@ -1534,6 +1627,7 @@ export default function App() {
       calculation: calculateUmh(p, stdDb, autoCutList, feederList),
     }));
     const newIdSet = new Set(recalculated.map((r) => r.id));
+    const skippedNote = skippedCount > 0 ? ` (${skippedCount} baris rusak dilewati)` : '';
 
     if (!isCloudActive) {
       const removedLocally = localRecords.filter((r) => !newIdSet.has(r.id));
@@ -1587,7 +1681,7 @@ export default function App() {
         handleCloudMutationError(err);
       }
     }
-    showToast(`Restore JSON selesai: ${recalculated.length} Assy dimuat.`);
+    showToast(`Restore JSON selesai: ${recalculated.length} Assy dimuat${skippedNote}.`);
   };
 
   const navItems: { id: NavTab; num: string; label: string; jp: string; icon: typeof Home }[] = [

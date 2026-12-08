@@ -27,6 +27,7 @@ import {
 } from '../engine/umhCalculator';
 import { AssyInputPayload, AssyRecord } from '../types/umh';
 import { ExcelLayoutMode, exportUmhExcel } from '../utils/excelExporter';
+import { validateAndSanitizeAssyPayloads } from '../utils/excelParser';
 import { exportSingleAssyPdf, PdfLayoutMode } from '../utils/pdfExporter';
 
 import { ActionMenu } from './ActionMenu';
@@ -253,19 +254,36 @@ export function DatabaseAssyView({
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const text = await file.text();
-      const parsed = JSON.parse(text);
-      if (Array.isArray(parsed)) {
-        onImportJson(parsed);
-        setFeedback(`Berhasil memulihkan ${parsed.length} data Assy dari JSON.`);
+      if (file.size === 0) {
+        setFeedback('File JSON kosong (0 byte). Restore dibatalkan.');
+      } else if (file.size > 35 * 1024 * 1024) {
+        setFeedback('Ukuran file JSON melebihi batas aman 35 MB.');
       } else {
-        setFeedback('Format JSON tidak valid (harus berupa array data Assy).');
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        const { payloads, skippedCount } = validateAndSanitizeAssyPayloads(parsed);
+        if (payloads.length === 0) {
+          setFeedback(
+            'Format JSON tidak valid atau tidak berisi data Assy yang utuh (restore dibatalkan).'
+          );
+        } else {
+          onImportJson(payloads);
+          setFeedback(
+            `Berhasil memulihkan ${payloads.length} data Assy dari JSON${
+              skippedCount > 0 ? ` (${skippedCount} entri rusak dilewati)` : ''
+            }.`
+          );
+        }
       }
-    } catch {
-      setFeedback('Gagal membaca file JSON.');
+    } catch (err) {
+      setFeedback(
+        err instanceof Error && err.message.startsWith('Format JSON')
+          ? err.message
+          : 'Gagal membaca file JSON (file rusak atau format tidak valid).'
+      );
     }
     e.target.value = '';
-    setTimeout(() => setFeedback(null), 3500);
+    setTimeout(() => setFeedback(null), 4500);
   };
 
   return (

@@ -456,6 +456,15 @@ export function saveMasterChangeHistory(entries: MasterChangeHistoryEntry[]): vo
 
 const KEY_CLOUD_CATALOG = 'wh_cloud_assy_catalog_v1';
 const KEY_CLOUD_DETAIL_CACHE = 'wh_cloud_assy_details_v1';
+const MAX_DETAIL_CACHE_RECORDS = 250;
+
+let detailCacheQueue: Promise<unknown> = Promise.resolve();
+
+function enqueueDetailCacheOp<T>(op: () => Promise<T>): Promise<T> {
+  const next = detailCacheQueue.then(op, op);
+  detailCacheQueue = next.catch(() => undefined);
+  return next;
+}
 
 export interface CloudCatalogCachePayload {
   revision: string;
@@ -465,7 +474,10 @@ export interface CloudCatalogCachePayload {
 export async function loadCloudCatalogCache(): Promise<CloudCatalogCachePayload | null> {
   const cached = await idbGet<CloudCatalogCachePayload>(KEY_CLOUD_CATALOG);
   if (cached && typeof cached.revision === 'string' && Array.isArray(cached.entries)) {
-    return cached;
+    const validEntries = cached.entries.filter(
+      (e): e is AssyCatalogEntry => Boolean(e && typeof e === 'object' && typeof e.id === 'string')
+    );
+    return { revision: cached.revision, entries: validEntries };
   }
   return null;
 }
@@ -479,36 +491,78 @@ export async function saveCloudCatalogCache(
 
 export async function loadCloudDetailCacheMap(): Promise<Record<string, AssyRecord>> {
   const cached = await idbGet<Record<string, AssyRecord>>(KEY_CLOUD_DETAIL_CACHE);
-  return cached && typeof cached === 'object' ? cached : {};
-}
-
-export async function putCloudDetailCacheRecords(records: AssyRecord[]): Promise<void> {
-  if (records.length === 0) return;
-  const map = await loadCloudDetailCacheMap();
-  records.forEach((rec) => {
-    if (!rec._isCatalogStub) {
-      map[rec.id] = rec;
-    }
-  });
-  await idbSet(KEY_CLOUD_DETAIL_CACHE, map);
-}
-
-export async function deleteCloudDetailCacheIds(ids: string[]): Promise<void> {
-  if (ids.length === 0) return;
-  const map = await loadCloudDetailCacheMap();
-  let changed = false;
-  ids.forEach((id) => {
-    if (id in map) {
-      delete map[id];
-      changed = true;
-    }
-  });
-  if (changed) {
-    await idbSet(KEY_CLOUD_DETAIL_CACHE, map);
+  if (!cached || typeof cached !== 'object' || Array.isArray(cached)) {
+    return {};
   }
+  const clean: Record<string, AssyRecord> = {};
+  for (const [k, v] of Object.entries(cached)) {
+    if (
+      k !== '__proto__' &&
+      k !== 'constructor' &&
+      k !== 'prototype' &&
+      v &&
+      typeof v === 'object' &&
+      typeof v.id === 'string' &&
+      v.params &&
+      typeof v.params === 'object'
+    ) {
+      clean[k] = v;
+    }
+  }
+  return clean;
 }
 
-export async function clearCloudDetailCache(): Promise<void> {
-  await idbDelete(KEY_CLOUD_DETAIL_CACHE);
+export function putCloudDetailCacheRecords(records: AssyRecord[]): Promise<void> {
+  if (records.length === 0) return Promise.resolve();
+  return enqueueDetailCacheOp(async () => {
+    const map = await loadCloudDetailCacheMap();
+    let changed = false;
+    records.forEach((rec) => {
+      if (rec && !rec._isCatalogStub && typeof rec.id === 'string' && rec.id) {
+        map[rec.id] = rec;
+        changed = true;
+      }
+    });
+    if (!changed) return;
+
+    const keys = Object.keys(map);
+    if (keys.length > MAX_DETAIL_CACHE_RECORDS) {
+      const sorted = keys.sort((a, b) =>
+        (map[b]?.updatedAt || '').localeCompare(map[a]?.updatedAt || '')
+      );
+      const trimmed: Record<string, AssyRecord> = {};
+      for (let i = 0; i < MAX_DETAIL_CACHE_RECORDS; i += 1) {
+        const k = sorted[i];
+        trimmed[k] = map[k];
+      }
+      await idbSet(KEY_CLOUD_DETAIL_CACHE, trimmed);
+      return;
+    }
+
+    await idbSet(KEY_CLOUD_DETAIL_CACHE, map);
+  });
+}
+
+export function deleteCloudDetailCacheIds(ids: string[]): Promise<void> {
+  if (ids.length === 0) return Promise.resolve();
+  return enqueueDetailCacheOp(async () => {
+    const map = await loadCloudDetailCacheMap();
+    let changed = false;
+    ids.forEach((id) => {
+      if (id in map) {
+        delete map[id];
+        changed = true;
+      }
+    });
+    if (changed) {
+      await idbSet(KEY_CLOUD_DETAIL_CACHE, map);
+    }
+  });
+}
+
+export function clearCloudDetailCache(): Promise<void> {
+  return enqueueDetailCacheOp(async () => {
+    await idbDelete(KEY_CLOUD_DETAIL_CACHE);
+  });
 }
 
