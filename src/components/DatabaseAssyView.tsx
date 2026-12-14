@@ -7,12 +7,14 @@ import {
   FileSpreadsheet,
   FileText,
   FolderArchive,
+  Hash,
   History,
   Loader2,
   Plus,
   Printer,
   RefreshCw,
   Search,
+  Star,
   Trash2,
   Upload,
   User as UserIcon,
@@ -108,6 +110,7 @@ export function DatabaseAssyView({
   const [batchModalOpen, setBatchModalOpen] = useState(false);
   const [batchRecords, setBatchRecords] = useState<AssyRecord[] | null>(null);
   const [isBulkLoading, setIsBulkLoading] = useState(false);
+  const [roundDecimals, setRoundDecimals] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const effectiveTotalCount = Math.max(totalCount, records.length);
@@ -363,6 +366,21 @@ export function DatabaseAssyView({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={() => setRoundDecimals((prev) => !prev)}
+              aria-pressed={roundDecimals}
+              title="Hilangkan koma berlebih: Sec tanpa koma (0 desimal) & Hour 2 angka di belakang koma"
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                roundDecimals
+                  ? 'bg-[#1E3A8A] border-[#1E3A8A] text-white shadow-xs'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <Hash className={`w-3.5 h-3.5 ${roundDecimals ? 'text-white' : 'text-[#1E3A8A]'}`} />
+              <span>{roundDecimals ? 'Koma Dihilangkan' : 'Hilangkan Koma'}</span>
+            </button>
+
+            <button
+              type="button"
               disabled={effectiveTotalCount === 0 || isBulkLoading}
               onClick={() => void handleOpenBatchModal()}
               title="Ekspor gabungan ke arsip ZIP (Excel / PDF)"
@@ -543,7 +561,7 @@ export function DatabaseAssyView({
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
-                    <th className="py-3 pl-4 pr-2 w-10">
+                    <th className="py-3 pl-4 pr-2 w-10 text-center">
                       <input
                         type="checkbox"
                         checked={allFilteredSelected}
@@ -552,14 +570,19 @@ export function DatabaseAssyView({
                         className="w-4 h-4 rounded border-slate-300 text-[#1E3A8A] focus:ring-[#1E3A8A] cursor-pointer"
                       />
                     </th>
-                    <th className="py-3 px-4">Assy Number</th>
-                    <th className="py-3 px-4">Customer &amp; Metode</th>
-                    <th className="py-3 px-4 text-right">CCT</th>
-                    <th className="py-3 px-4 text-right whitespace-nowrap">Std Sec (s)</th>
-                    <th className="py-3 px-4 text-right whitespace-nowrap">Allow Sec (s)</th>
-                    <th className="py-3 px-4 text-right whitespace-nowrap">Std Hour (hr)</th>
-                    <th className="py-3 px-4 text-right whitespace-nowrap">Allow Hour (hr)</th>
-                    <th className="py-3 px-4 text-right">Aksi</th>
+                    <th className="py-3 px-4 text-center">Assy Number</th>
+                    <th className="py-3 px-4 text-center">Metode &amp; Parameter</th>
+                    <th className="py-3 px-6 text-center whitespace-nowrap">CCT</th>
+                    <th className="py-3 px-3 text-center whitespace-nowrap border-l border-slate-200/80">
+                      REG / SMV
+                    </th>
+                    <th className="py-3 px-4 text-center whitespace-nowrap border-l border-slate-200/80">
+                      Sec
+                    </th>
+                    <th className="py-3 px-4 text-center whitespace-nowrap border-l border-r border-slate-200/80">
+                      Hour
+                    </th>
+                    <th className="py-3 px-4 text-center">Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200/80 text-sm">
@@ -580,6 +603,15 @@ export function DatabaseAssyView({
                       smvCalc.totalAllowByProcessSec,
                       smvCalc.totalAllowByFinalSec
                     );
+                    const hasAllowance =
+                      (rec.params.allowanceMode !== 'none' &&
+                        (rec.params.pfdAllowancePct ?? 0) > 0) ||
+                      (rec.params.difficultyRating ?? 0) > 0 ||
+                      Math.abs(regAllowSec - regStdSec) > 0.001;
+                    const activeRegSec = hasAllowance ? regAllowSec : regStdSec;
+                    const activeRegHour = activeRegSec / 3600;
+                    const activeSmvSec = hasAllowance ? smvAllowSec : smvStdSec;
+                    const activeSmvHour = activeSmvSec / 3600;
                     const isSelected = activeSelectedIds.has(rec.id);
 
                     return (
@@ -603,35 +635,78 @@ export function DatabaseAssyView({
                             className="w-4 h-4 rounded border-slate-300 text-[#1E3A8A] focus:ring-[#1E3A8A] cursor-pointer"
                           />
                         </td>
-                        <td className="py-3 px-4 font-bold text-slate-900 font-mono-num whitespace-nowrap">
-                          {rec.params.assyNo}
-                        </td>
-                        <td className="py-3 px-4 text-slate-700">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-medium text-slate-900">
+                        <td className="py-2.5 px-4 whitespace-nowrap align-middle">
+                          <div className="font-bold text-slate-900 font-mono-num">
+                            {rec.params.assyNo}
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-600">
+                            <span className="font-medium text-slate-700">
                               {rec.params.customer || '-'}
                             </span>
-                            {(rec.params.difficultyRating ?? 0) > 0 && (
-                              <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-[10px] font-mono-num font-semibold text-amber-800 whitespace-nowrap">
-                                Kesulitan: {(rec.params.difficultyRating ?? 0).toFixed(1)} ★ (+
-                                {(
-                                  rec.calculation.difficultyPct ??
-                                  resolveDifficultyPercentage(rec.params.difficultyRating ?? 0)
-                                ).toFixed(2)}
-                                %)
-                              </span>
-                            )}
+                            {rec.params.allowanceMode !== 'none' &&
+                              (rec.params.pfdAllowancePct ?? 0) > 0 && (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100/90 border border-amber-300 text-[10px] font-semibold text-amber-900">
+                                  <span>PFD</span>
+                                  <span className="font-mono-num">
+                                    {rec.params.pfdAllowancePct}%
+                                  </span>
+                                </span>
+                              )}
                           </div>
-                          <div className="text-xs text-slate-500">
-                            {getAllowanceModeLabel(rec.params.allowanceMode, 'short')}
-                            {rec.params.allowanceMode !== 'none' && (
-                              <>
-                                {' '}· PFD{' '}
-                                <span className="font-mono-num">{rec.params.pfdAllowancePct}%</span>
-                              </>
-                            )}{' '}
-                            · LOT{' '}
-                            <span className="font-mono-num">{getEffectiveLot(rec.params.lot)}</span>
+                          {(() => {
+                            const rating = rec.params.difficultyRating ?? 0;
+                            const pct =
+                              rec.calculation.difficultyPct ??
+                              resolveDifficultyPercentage(rating);
+                            return (
+                              <div
+                                className="mt-1 inline-flex items-center gap-0.5"
+                                title={
+                                  rating > 0
+                                    ? `Tingkat Kesulitan: ${rating.toFixed(1)} ★ (+${pct.toFixed(2)}%)`
+                                    : 'Tingkat Kesulitan: 0 ★'
+                                }
+                              >
+                                {[1, 2, 3, 4, 5].map((starNum) => {
+                                  const halfVal = starNum - 0.5;
+                                  const isFull = rating >= starNum;
+                                  const isHalf = !isFull && rating >= halfVal;
+                                  return (
+                                    <span
+                                      key={starNum}
+                                      className="relative inline-flex w-3.5 h-3.5 shrink-0"
+                                    >
+                                      <Star
+                                        className={`w-3.5 h-3.5 ${
+                                          isFull
+                                            ? 'fill-amber-400 text-amber-500'
+                                            : 'fill-slate-200/70 text-slate-300/75'
+                                        }`}
+                                      />
+                                      {isHalf && (
+                                        <span className="absolute inset-y-0 left-0 w-1/2 overflow-hidden pointer-events-none">
+                                          <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-500" />
+                                        </span>
+                                      )}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            );
+                          })()}
+                        </td>
+                        <td className="py-2.5 px-4 text-slate-700 align-middle">
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-700">
+                            <span className="font-medium text-slate-800">
+                              {getAllowanceModeLabel(rec.params.allowanceMode, 'short')}
+                            </span>
+                            <span className="text-slate-400">·</span>
+                            <span className="text-slate-600">
+                              LOT{' '}
+                              <span className="font-mono-num font-semibold text-slate-800">
+                                {getEffectiveLot(rec.params.lot)}
+                              </span>
+                            </span>
                           </div>
                           {(rec.createdByName || rec.updatedByName) && (
                             <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500">
@@ -647,95 +722,182 @@ export function DatabaseAssyView({
                             </div>
                           )}
                         </td>
-                        <td className="py-3 px-4 text-right font-mono-num text-slate-700">
+                        <td className="py-3 px-6 text-center font-mono-num text-slate-700 align-middle whitespace-nowrap">
                           {rec.params.masterCct}
                         </td>
-                        <td className="py-3 px-4 text-right font-mono-num">
-                          <div className="font-semibold text-slate-800">{regStdSec.toFixed(2)}</div>
-                          <div className="text-[11px] text-slate-500">SMV {smvStdSec.toFixed(2)}</div>
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono-num">
-                          <div className="font-bold text-[#047857]">{regAllowSec.toFixed(2)}</div>
-                          <div className="text-[11px] text-slate-500">SMV {smvAllowSec.toFixed(2)}</div>
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono-num">
-                          <div className="font-semibold text-slate-800">
-                            {(regStdSec / 3600).toFixed(4)}
-                          </div>
-                          <div className="text-[11px] text-slate-500">
-                            SMV {(smvStdSec / 3600).toFixed(4)}
-                          </div>
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono-num">
-                          <div className="font-bold text-[#1E3A8A]">
-                            {(regAllowSec / 3600).toFixed(4)}
-                          </div>
-                          <div className="text-[11px] text-slate-500">
-                            SMV {(smvAllowSec / 3600).toFixed(4)}
+
+                        {/* Kolom Patokan REG / SMV (Atas-Bawah Menyatu dengan Sec & Hour) */}
+                        <td className="p-0 align-middle border-l border-slate-200/80 whitespace-nowrap">
+                          <div className="grid grid-rows-2 divide-y divide-slate-200/70">
+                            <div className="h-9 px-3 bg-blue-50/70 flex items-center justify-center">
+                              <span className="text-xs font-bold font-mono-num text-[#1E3A8A]">
+                                REG
+                              </span>
+                            </div>
+                            <div className="h-9 px-3 bg-emerald-50/70 flex items-center justify-center">
+                              <span className="text-xs font-bold font-mono-num text-[#047857]">
+                                SMV
+                              </span>
+                            </div>
                           </div>
                         </td>
+
+                        {/* Kolom Sec (Atas: REG bg biru pudar, Bawah: SMV bg hijau pudar) */}
+                        <td className="p-0 align-middle border-l border-slate-200/80 font-mono-num whitespace-nowrap">
+                          <div className="grid grid-rows-2 divide-y divide-slate-200/70">
+                            <div className="h-9 px-3.5 bg-blue-50/70 flex items-center justify-end">
+                              <span
+                                className="inline-flex items-center gap-1 font-semibold text-[#1E3A8A]"
+                                title={
+                                  hasAllowance
+                                    ? 'REG Allow Sec (Allowance sudah diisi)'
+                                    : 'REG Std Sec (Allowance belum diisi)'
+                                }
+                              >
+                                <span>
+                                  {roundDecimals
+                                    ? Math.round(activeRegSec).toString()
+                                    : activeRegSec.toFixed(2)}
+                                </span>
+                                <span className="text-[10px] font-normal text-slate-500">
+                                  sec
+                                </span>
+                              </span>
+                            </div>
+                            <div className="h-9 px-3.5 bg-emerald-50/70 flex items-center justify-end">
+                              <span
+                                className="inline-flex items-center gap-1 font-semibold text-[#047857]"
+                                title={
+                                  hasAllowance
+                                    ? 'SMV Allow Sec (Allowance sudah diisi)'
+                                    : 'SMV Std Sec (Allowance belum diisi)'
+                                }
+                              >
+                                <span>
+                                  {roundDecimals
+                                    ? Math.round(activeSmvSec).toString()
+                                    : activeSmvSec.toFixed(2)}
+                                </span>
+                                <span className="text-[10px] font-normal text-slate-500">
+                                  sec
+                                </span>
+                              </span>
+                            </div>
+                          </div>
+                        </td>
+
+                        {/* Kolom Hour (Atas: REG bg biru pudar, Bawah: SMV bg hijau pudar) */}
+                        <td className="p-0 align-middle border-l border-r border-slate-200/80 font-mono-num whitespace-nowrap">
+                          <div className="grid grid-rows-2 divide-y divide-slate-200/70">
+                            <div className="h-9 px-3.5 bg-blue-50/70 flex items-center justify-end">
+                              <span
+                                className="inline-flex items-center gap-1 font-semibold text-[#1E3A8A]"
+                                title={
+                                  hasAllowance
+                                    ? 'REG Allow Hour (Allowance sudah diisi)'
+                                    : 'REG Std Hour (Allowance belum diisi)'
+                                }
+                              >
+                                <span>
+                                  {roundDecimals
+                                    ? activeRegHour.toFixed(2)
+                                    : activeRegHour.toFixed(4)}
+                                </span>
+                                <span className="text-[10px] font-normal text-slate-500">
+                                  hour
+                                </span>
+                              </span>
+                            </div>
+                            <div className="h-9 px-3.5 bg-emerald-50/70 flex items-center justify-end">
+                              <span
+                                className="inline-flex items-center gap-1 font-semibold text-[#047857]"
+                                title={
+                                  hasAllowance
+                                    ? 'SMV Allow Hour (Allowance sudah diisi)'
+                                    : 'SMV Std Hour (Allowance belum diisi)'
+                                }
+                              >
+                                <span>
+                                  {roundDecimals
+                                    ? activeSmvHour.toFixed(2)
+                                    : activeSmvHour.toFixed(4)}
+                                </span>
+                                <span className="text-[10px] font-normal text-slate-500">
+                                  hour
+                                </span>
+                              </span>
+                            </div>
+                          </div>
+                        </td>
+
                         <td
-                          className="py-3 px-4 text-right whitespace-nowrap"
+                          className="py-0 px-3 text-center whitespace-nowrap align-middle"
                           onClick={(e) => e.stopPropagation()}
                         >
-                          <div className="inline-flex items-center justify-end gap-1">
-                            <ActionMenu
-                              compact
-                              fixedPosition
-                              label="XLS"
-                              menuWidthClass="w-60"
-                              ariaLabel={`Unduh Excel untuk ${rec.params.assyNo}`}
-                              triggerIcon={FileSpreadsheet}
-                              triggerIconClassName="text-[#047857]"
-                              triggerClassName="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-50/70 border border-emerald-200/80 text-[10px] font-bold font-mono-num text-[#047857] hover:bg-emerald-100/80 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                              items={[
-                                {
-                                  id: 'excel_summary',
-                                  label: 'Excel Ringkas',
-                                  description: 'Rekap 21 proses REG & SMV',
-                                  icon: FileSpreadsheet,
-                                  iconClassName: 'text-[#047857]',
-                                  onClick: () => void handleExportSingleRowExcel(rec, 'summary'),
-                                },
-                                {
-                                  id: 'excel_detailed',
-                                  label: 'Excel Lengkap',
-                                  description: 'Rekap + rincian seluruh sub-step',
-                                  icon: FileSpreadsheet,
-                                  iconClassName: 'text-[#047857]',
-                                  onClick: () => void handleExportSingleRowExcel(rec, 'detailed'),
-                                },
-                              ]}
-                            />
+                          <div className="inline-flex items-center justify-center gap-1">
+                            <div className="grid grid-rows-2 divide-y divide-slate-200/70">
+                              <div className="h-9 flex items-center justify-center">
+                                <ActionMenu
+                                  compact
+                                  fixedPosition
+                                  label="PDF"
+                                  menuWidthClass="w-60"
+                                  ariaLabel={`Unduh PDF untuk ${rec.params.assyNo}`}
+                                  triggerIcon={FileText}
+                                  triggerIconClassName="text-[#1E3A8A]"
+                                  triggerClassName="inline-flex items-center justify-center gap-1 px-2 py-1 rounded text-xs font-bold font-mono-num text-[#1E3A8A] hover:bg-blue-50/80 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                                  items={[
+                                    {
+                                      id: 'pdf_summary',
+                                      label: 'PDF Ringkas',
+                                      description: '1 halaman A4 rekap 21 proses',
+                                      icon: FileText,
+                                      iconClassName: 'text-[#1E3A8A]',
+                                      onClick: () => void handleExportSingleRowPdf(rec, 'summary'),
+                                    },
+                                    {
+                                      id: 'pdf_detailed',
+                                      label: 'PDF Lengkap',
+                                      description: '21 proses + seluruh rincian sub-step',
+                                      icon: FileText,
+                                      iconClassName: 'text-[#1E3A8A]',
+                                      onClick: () => void handleExportSingleRowPdf(rec, 'detailed'),
+                                    },
+                                  ]}
+                                />
+                              </div>
 
-                            <ActionMenu
-                              compact
-                              fixedPosition
-                              label="PDF"
-                              menuWidthClass="w-60"
-                              ariaLabel={`Unduh PDF untuk ${rec.params.assyNo}`}
-                              triggerIcon={FileText}
-                              triggerIconClassName="text-[#1E3A8A]"
-                              triggerClassName="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-blue-50/70 border border-blue-200/80 text-[10px] font-bold font-mono-num text-[#1E3A8A] hover:bg-blue-100/80 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                              items={[
-                                {
-                                  id: 'pdf_summary',
-                                  label: 'PDF Ringkas',
-                                  description: '1 halaman A4 rekap 21 proses',
-                                  icon: FileText,
-                                  iconClassName: 'text-[#1E3A8A]',
-                                  onClick: () => void handleExportSingleRowPdf(rec, 'summary'),
-                                },
-                                {
-                                  id: 'pdf_detailed',
-                                  label: 'PDF Lengkap',
-                                  description: '21 proses + seluruh rincian sub-step',
-                                  icon: FileText,
-                                  iconClassName: 'text-[#1E3A8A]',
-                                  onClick: () => void handleExportSingleRowPdf(rec, 'detailed'),
-                                },
-                              ]}
-                            />
+                              <div className="h-9 flex items-center justify-center">
+                                <ActionMenu
+                                  compact
+                                  fixedPosition
+                                  label="XLS"
+                                  menuWidthClass="w-60"
+                                  ariaLabel={`Unduh Excel untuk ${rec.params.assyNo}`}
+                                  triggerIcon={FileSpreadsheet}
+                                  triggerIconClassName="text-[#047857]"
+                                  triggerClassName="inline-flex items-center justify-center gap-1 px-2 py-1 rounded text-xs font-bold font-mono-num text-[#047857] hover:bg-emerald-50/80 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                                  items={[
+                                    {
+                                      id: 'excel_summary',
+                                      label: 'Excel Ringkas',
+                                      description: 'Rekap 21 proses REG & SMV',
+                                      icon: FileSpreadsheet,
+                                      iconClassName: 'text-[#047857]',
+                                      onClick: () => void handleExportSingleRowExcel(rec, 'summary'),
+                                    },
+                                    {
+                                      id: 'excel_detailed',
+                                      label: 'Excel Lengkap',
+                                      description: 'Rekap + rincian seluruh sub-step',
+                                      icon: FileSpreadsheet,
+                                      iconClassName: 'text-[#047857]',
+                                      onClick: () => void handleExportSingleRowExcel(rec, 'detailed'),
+                                    },
+                                  ]}
+                                />
+                              </div>
+                            </div>
 
                             <ActionMenu
                               compact

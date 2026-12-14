@@ -155,23 +155,34 @@ export function HomeView({
     let trendData: TrendPoint[] = [];
 
     if (groupMode === 'by_assy') {
+      const sortedByCctAndUmh = [...records].sort((a, b) => {
+        const cctA = Number(a.params.masterCct) || 0;
+        const cctB = Number(b.params.masterCct) || 0;
+        if (cctA !== cctB) return cctA - cctB;
+        const umhA = getActiveAllowSec(a, 'reg');
+        const umhB = getActiveAllowSec(b, 'reg');
+        if (umhA !== umhB) return umhA - umhB;
+        return (a.params.assyNo || '').localeCompare(b.params.assyNo || '');
+      });
+
       let runningSum = 0;
-      trendData = chronological.map((rec, idx) => {
+      trendData = sortedByCctAndUmh.map((rec, idx) => {
         const regSec = getActiveAllowSec(rec, 'reg');
         const smvSec = getActiveAllowSec(rec, 'smv');
         runningSum += regSec;
+        const cctVal = Number(rec.params.masterCct) || 0;
         const shortAssy =
-          rec.params.assyNo.length > 14
-            ? `${rec.params.assyNo.slice(0, 12)}…`
+          rec.params.assyNo.length > 12
+            ? `${rec.params.assyNo.slice(0, 10)}…`
             : rec.params.assyNo;
         return {
           key: rec.id,
-          label: shortAssy,
-          subtitle: `${rec.params.assyNo} · ${rec.params.customer || '-'}`,
+          label: `${cctVal} CCT · ${shortAssy}`,
+          subtitle: `${rec.params.assyNo} · ${rec.params.customer || '-'} (${cctVal} CCT)`,
           regVal: roundVal(regSec * factor),
           smvVal: roundVal(smvSec * factor),
           runningAvgReg: roundVal((runningSum / (idx + 1)) * factor),
-          cct: rec.params.masterCct,
+          cct: cctVal,
           count: 1,
           record: rec,
         };
@@ -605,7 +616,7 @@ export function HomeView({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs font-semibold text-slate-800">
                     {groupMode === 'by_assy'
-                      ? 'Tren UMH per Assy & Rata-Rata Kumulatif'
+                      ? 'Tren UMH per Assy (Diurutkan Kiri → Kanan: Jml CCT vs UMH)'
                       : 'Tren Rata-Rata UMH Harian & Rata-Rata Kumulatif'}
                   </div>
                   <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-600">
@@ -688,8 +699,8 @@ export function HomeView({
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between gap-4 pt-1 border-t border-slate-100 text-[11px] text-slate-500">
-                                  <span>Rata-Rata CCT</span>
-                                  <span>{pt.cct} CCT</span>
+                                  <span>{pt.count > 1 ? 'Rata-Rata CCT' : 'Jumlah CCT'}</span>
+                                  <span className="font-semibold text-slate-700">{pt.cct} CCT</span>
                                 </div>
                               </div>
                               {pt.record && (
