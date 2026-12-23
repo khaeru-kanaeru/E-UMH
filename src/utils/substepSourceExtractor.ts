@@ -53,7 +53,7 @@ export interface AnnotatedPpcsRow {
   note: string;
   sharePct?: number;
   highlightCols?: Array<
-    'cl' | 'size' | 'colour' | 'termR' | 'termF' | 'seal' | 'marker' | 'joint' | 'twist'
+    'cl' | 'size' | 'colour' | 'termR' | 'termF' | 'seal' | 'accR' | 'accF' | 'noteR' | 'noteF' | 'marker' | 'joint' | 'twist'
   >;
 }
 
@@ -82,6 +82,8 @@ export type SourceDataSection =
       showJointCol?: boolean;
       showTwistCol?: boolean;
       showSealCols?: boolean;
+      sealColsTitle?: [string, string];
+      showNoteCols?: boolean;
     }
   | {
       id: string;
@@ -1311,36 +1313,99 @@ export function extractSubStepSourceData(args: {
       const isManualSolderOnly =
         subStep && !isCelupOnly && (subText.includes('solder') || subText.includes('hand'));
 
+      const getSolderFields = (r: PpcsWireItem) => [
+        r.termR,
+        r.accR1,
+        r.accR2,
+        r.noteR || '',
+        r.termF,
+        r.accF1,
+        r.accF2,
+        r.noteF || '',
+      ];
+      const hasDip = (r: PpcsWireItem) =>
+        r.kind !== '' && getSolderFields(r).some((x) => x.toLowerCase().includes('celup'));
+      const hasManualSolder = (r: PpcsWireItem) =>
+        r.kind !== '' &&
+        getSolderFields(r).some(
+          (x) => x.toLowerCase().includes('solder') && !x.toLowerCase().includes('celup')
+        );
+
       const solderPpcs = allocs.filter((a) => {
-        const comb = `${a.row.termR} ${a.row.termF} ${a.row.jointNo}`.toUpperCase();
-        const hasCelup = comb.includes('CELUP') || comb.includes('DIP');
-        const hasSolder = comb.includes('SOLDER');
-        if (isCelupOnly) return hasCelup;
-        if (isManualSolderOnly) return hasSolder && !hasCelup;
-        return hasSolder || hasCelup;
+        if (isCelupOnly) return hasDip(a.row);
+        if (isManualSolderOnly) return hasManualSolder(a.row);
+        return hasDip(a.row) || hasManualSolder(a.row);
       });
 
       explanation = isCelupOnly
-        ? `Dip Soldering (Celup) diambil dari baris PPCS yang memiliki instruksi CELUP / DIP (${solderPpcs.length} baris).`
+        ? `Dip Soldering (Celup) diambil dari baris PPCS yang memiliki kata CELUP pada kolom Term R/F, ACC R/F, atau Note R/F (${solderPpcs.length} baris).`
         : isManualSolderOnly
-        ? `Manual Soldering diambil dari baris PPCS yang memiliki terminal/proses SOLDER non-celup (${solderPpcs.length} baris).`
-        : `Seluruh baris PPCS yang memerlukan penyolderan manual maupun Dip Soldering (${solderPpcs.length} baris).`;
+        ? `Manual Soldering diambil dari baris PPCS yang memiliki kata SOLDER (non-celup) pada kolom Term R/F, ACC R/F, atau Note R/F (${solderPpcs.length} baris).`
+        : `Seluruh baris PPCS yang memiliki kata SOLDER atau CELUP pada kolom Term R/F, ACC R/F, atau Note R/F (${solderPpcs.length} baris).`;
 
       sections.push({
         id: 'sld-ppcs',
         kind: 'PPCS',
         title: 'Data PPCS — Solder / Dip Soldering',
         rows: solderPpcs.map((a) => {
-          const comb = `${a.row.termR} ${a.row.termF} ${a.row.jointNo}`.toUpperCase();
+          const r = a.row;
+          const matchFn = (val: string) => {
+            const lower = val.toLowerCase();
+            if (isCelupOnly) return lower.includes('celup');
+            if (isManualSolderOnly) return lower.includes('solder') && !lower.includes('celup');
+            return lower.includes('solder') || lower.includes('celup');
+          };
+
+          const highlightCols: NonNullable<AnnotatedPpcsRow['highlightCols']> = [];
+          const sources: string[] = [];
+          if (matchFn(r.termR)) {
+            highlightCols.push('termR');
+            sources.push('Term R');
+          }
+          if (matchFn(r.termF)) {
+            highlightCols.push('termF');
+            sources.push('Term F');
+          }
+          if (matchFn(r.accR1) || matchFn(r.accR2)) {
+            highlightCols.push('accR');
+            sources.push('ACC R');
+          }
+          if (matchFn(r.accF1) || matchFn(r.accF2)) {
+            highlightCols.push('accF');
+            sources.push('ACC F');
+          }
+          if (matchFn(r.noteR || '')) {
+            highlightCols.push('noteR');
+            sources.push('Note R');
+          }
+          if (matchFn(r.noteF || '')) {
+            highlightCols.push('noteF');
+            sources.push('Note F');
+          }
+
+          const dip = hasDip(r);
+          const manual = hasManualSolder(r);
+          const kindLabel = isCelupOnly
+            ? 'Dip / Celup'
+            : isManualSolderOnly
+            ? 'Manual Solder'
+            : dip && manual
+            ? 'Manual Solder + Dip / Celup'
+            : dip
+            ? 'Dip / Celup'
+            : 'Manual Solder';
+
           return {
-            row: a.row,
+            row: r,
             wireSizeNum: a.sz,
-            note: comb.includes('CELUP') || comb.includes('DIP') ? 'Dip / Celup' : 'Manual Solder',
-            highlightCols: ['termR', 'termF', 'joint'],
+            note: sources.length > 0 ? `${kindLabel} (${sources.join(', ')})` : kindLabel,
+            highlightCols,
           };
         }),
-        noteHeader: 'Jenis Solder',
-        showJointCol: true,
+        noteHeader: 'Jenis & Sumber Deteksi',
+        showSealCols: true,
+        sealColsTitle: ['ACC R', 'ACC F'],
+        showNoteCols: true,
       });
       break;
     }

@@ -826,14 +826,14 @@ function executeVariant(
         const dipCcts = ppcs.filter(
           (r) =>
             r.kind !== '' &&
-            [r.termR, r.accR1, r.accR2, r.termF, r.accF1, r.accF2].some((x) =>
+            [r.termR, r.accR1, r.accR2, r.noteR || '', r.termF, r.accF1, r.accF2, r.noteF || ''].some((x) =>
               x.toLowerCase().includes('celup')
             )
         ).length;
         const solderCcts = ppcs.filter(
           (r) =>
             r.kind !== '' &&
-            [r.termR, r.accR1, r.accR2, r.termF, r.accF1, r.accF2].some(
+            [r.termR, r.accR1, r.accR2, r.noteR || '', r.termF, r.accF1, r.accF2, r.noteF || ''].some(
               (x) => x.toLowerCase().includes('solder') && !x.toLowerCase().includes('celup')
             )
         ).length;

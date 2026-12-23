@@ -40,7 +40,7 @@ import {
   auth,
   googleProvider,
   isQuotaExceededError,
-} from './firebase';
+} from './lib/firebase';
 import {
   ASSY_PAGE_SIZE,
   DuplicateAssyMatch,
@@ -62,6 +62,9 @@ import {
   fetchAssyCatalogFromCloud,
   fetchAssyRecordByIdFromCloud,
   fetchAssyRecordsByIdsFromCloud,
+  fetchMasterConfigOnce,
+  fetchRecycleBinOnce,
+  fetchRefreshHistoryOnce,
   findDuplicateAssyInCloud,
   getGoogleUserDisplayName,
   initializeCloudWorkspace,
@@ -80,15 +83,12 @@ import {
   restoreHistoryFromRecycleBinInCloud,
   restoreInPlaceAssyInCloud,
   saveMasterConfigToCloud,
-  subscribeMasterConfig,
-  subscribeRecycleBin,
-  subscribeRefreshHistory,
   syncAssyCatalogShardsInCloud,
   toCloudActor,
   toSharedDocId,
   updateSharedPendingMasterSyncInCloud,
-  updateUserPreferencesInCloud,
   upsertAssyRecordInCloud,
+  CloudMasterConfig,
 } from './services/firestoreService';
 import {
   AllowanceMode,
@@ -109,12 +109,19 @@ import { validateAndSanitizeAssyPayloads } from './utils/excelParser';
 import { computeAssyManualEditDiff, createMasterChangeEntry } from './utils/masterDiffEngine';
 import { PdfLayoutMode } from './utils/pdfExporter';
 import {
+  CLOUD_LAZY_SECTION_TTL_MS,
+  CLOUD_MASTER_TTL_MS,
+  broadcastCloudSyncEvent,
   deleteCloudDetailCacheIds,
   hydrateLocalWorkspaceFromIdb,
   loadAssyRecords,
   loadAutoCutList,
   loadCloudCatalogCache,
   loadCloudDetailCacheMap,
+  loadCloudDetailVersionMap,
+  loadCloudHistoryCache,
+  loadCloudMasterCache,
+  loadCloudRecycleCache,
   loadFeederList,
   loadLastPicName,
   loadMasterChangeHistory,
@@ -126,6 +133,9 @@ import {
   saveAssyPayloads,
   saveAutoCutList,
   saveCloudCatalogCache,
+  saveCloudHistoryCache,
+  saveCloudMasterCache,
+  saveCloudRecycleCache,
   saveLastPicName,
   saveMasterChangeHistory,
   savePendingMasterSync,
@@ -133,6 +143,7 @@ import {
   saveRefreshHistory,
   saveStdDatabase,
   saveFeederList,
+  subscribeCrossTabCloudSync,
 } from './utils/storage';
 
 interface GlobalToast {
@@ -189,8 +200,15 @@ export default function App() {
   const [recycleBinNeedsRulesPublish, setRecycleBinNeedsRulesPublish] = useState(false);
   const [copiedRulesBanner, setCopiedRulesBanner] = useState(false);
   const [cloudRetryNonce, setCloudRetryNonce] = useState(0);
+  const [isManualCloudSyncing, setIsManualCloudSyncing] = useState(false);
   const [dismissLoginHint, setDismissLoginHint] = useState(false);
   const [fatalCloudError, setFatalCloudError] = useState<Error | null>(null);
+
+  const lastMasterSyncAtRef = useRef<number>(0);
+  const lastHistorySyncAtRef = useRef<number>(0);
+  const lastRecycleSyncAtRef = useRef<number>(0);
+  const lastManualSyncClickAtRef = useRef<number>(0);
+  const masterSyncInFlightRef = useRef<boolean>(false);
 
   if (fatalCloudError) {
     throw fatalCloudError;
@@ -293,8 +311,21 @@ export default function App() {
 
   const handleCloudMutationError = useCallback((err: unknown) => {
     const msg = err instanceof Error ? err.message : String(err);
+    const lowerMsg = msg.toLowerCase();
     if (isRecycleBinPermissionError(err)) {
       setRecycleBinNeedsRulesPublish(true);
+      return;
+    }
+    if (
+      lowerMsg.includes('permission-denied') ||
+      lowerMsg.includes('permission_denied') ||
+      lowerMsg.includes('missing or insufficient permissions')
+    ) {
+      setCloudReady(false);
+      setRecycleBinNeedsRulesPublish(true);
+      setCloudNotice(
+        'Akses Firestore ditolak (PERMISSION_DENIED). Pastikan Firestore Rules pada proyek Firebase Anda sudah dipublikasikan dan email akun Google Anda terverifikasi.'
+      );
       return;
     }
     if (isOfflineOrNetworkError(err)) {
@@ -365,12 +396,13 @@ export default function App() {
           }
 
           const cloudEntries = await fetchAssyCatalogFromCloud();
+          const shardCount =
+            cfg.catalogShardCount ?? Math.max(1, Math.ceil(cloudEntries.length / 600));
           setCloudCatalogEntries(cloudEntries);
-          setCloudCatalogShardCount(
-            cfg.catalogShardCount ?? Math.max(1, Math.ceil(cloudEntries.length / 600))
-          );
+          setCloudCatalogShardCount(shardCount);
           loadedCatalogRevisionRef.current = rev;
           await saveCloudCatalogCache(rev, cloudEntries);
+          broadcastCloudSyncEvent({ type: 'catalog_updated', revision: rev, shardCount });
           return;
         }
 
@@ -388,6 +420,11 @@ export default function App() {
         loadedCatalogRevisionRef.current = built.revision;
         await saveCloudCatalogCache(built.revision, built.entries);
         await putCloudDetailCacheRecords(built.fullRecords);
+        broadcastCloudSyncEvent({
+          type: 'catalog_updated',
+          revision: built.revision,
+          shardCount: built.shardCount,
+        });
       } catch (err) {
         handleCloudMutationError(err);
       } finally {
@@ -403,6 +440,206 @@ export default function App() {
       }
     },
     [authUser, handleCloudMutationError]
+  );
+
+  const persistMasterCacheSnapshot = useCallback(
+    async (
+      overrides?: Partial<{
+        stdDb: StdDatabase;
+        autoCutList: AutoCutItem[];
+        feederList: FeederItem[];
+        pendingMasterSync: boolean;
+        catalogRevision: string;
+        catalogReady: boolean;
+        catalogShardCount: number;
+      }>,
+      fetchedAt = Date.now(),
+      broadcast = true
+    ) => {
+      const snap = localSnapshotRef.current;
+      const rev = overrides?.catalogRevision ?? loadedCatalogRevisionRef.current;
+      const shardCount = overrides?.catalogShardCount ?? snap.cloudCatalogShardCount;
+      await saveCloudMasterCache(
+        {
+          stdDb: overrides?.stdDb ?? snap.stdDb,
+          autoCutList: overrides?.autoCutList ?? snap.autoCutList,
+          feederList: overrides?.feederList ?? snap.feederList,
+          pendingMasterSync: overrides?.pendingMasterSync ?? snap.hasPendingMasterChanges,
+          ...(rev ? { catalogRevision: rev, catalogReady: overrides?.catalogReady ?? true } : {}),
+          ...(shardCount > 0 ? { catalogShardCount: shardCount } : {}),
+        },
+        fetchedAt
+      );
+      lastMasterSyncAtRef.current = fetchedAt;
+      if (broadcast) {
+        broadcastCloudSyncEvent({ type: 'master_updated', fetchedAt });
+      }
+    },
+    []
+  );
+
+  const applyMasterConfigFromCloud = useCallback(
+    async (cfg: CloudMasterConfig, fetchedAt = Date.now(), broadcast = true) => {
+      localSnapshotRef.current.stdDb = cfg.stdDb;
+      localSnapshotRef.current.autoCutList = cfg.autoCutList;
+      localSnapshotRef.current.feederList = cfg.feederList;
+      setStdDb(cfg.stdDb);
+      saveStdDatabase(cfg.stdDb);
+      setAutoCutList(cfg.autoCutList);
+      saveAutoCutList(cfg.autoCutList);
+      setFeederList(cfg.feederList);
+      saveFeederList(cfg.feederList);
+      if (typeof cfg.pendingMasterSync === 'boolean') {
+        localSnapshotRef.current.hasPendingMasterChanges = cfg.pendingMasterSync;
+        setHasPendingMasterChanges(cfg.pendingMasterSync);
+        savePendingMasterSync(cfg.pendingMasterSync);
+      }
+      await saveCloudMasterCache(
+        {
+          stdDb: cfg.stdDb,
+          autoCutList: cfg.autoCutList,
+          feederList: cfg.feederList,
+          pendingMasterSync: cfg.pendingMasterSync,
+          updatedByName: cfg.updatedByName,
+          catalogRevision: cfg.catalogRevision,
+          catalogReady: cfg.catalogReady,
+          catalogShardCount: cfg.catalogShardCount,
+        },
+        fetchedAt
+      );
+      lastMasterSyncAtRef.current = fetchedAt;
+      if (broadcast) {
+        broadcastCloudSyncEvent({ type: 'master_updated', fetchedAt });
+      }
+      await syncCatalogFromRevision(cfg);
+    },
+    [syncCatalogFromRevision]
+  );
+
+  // Lazy one-time fetcher for Refresh & Master Change History (5-min IndexedDB TTL)
+  const syncHistoryFromCloud = useCallback(
+    async (force = false) => {
+      if (!authUser || !authUser.emailVerified || cloudQuotaPaused) return;
+      const now = Date.now();
+      if (!force && now - lastHistorySyncAtRef.current < CLOUD_LAZY_SECTION_TTL_MS) {
+        return;
+      }
+      if (!force) {
+        const cachedHist = await loadCloudHistoryCache();
+        if (cachedHist && now - cachedHist.fetchedAt < CLOUD_LAZY_SECTION_TTL_MS) {
+          setRefreshHistory(cachedHist.refreshHistory);
+          saveRefreshHistory(cachedHist.refreshHistory);
+          setMasterChangeHistory(cachedHist.masterChangeHistory);
+          saveMasterChangeHistory(cachedHist.masterChangeHistory);
+          lastHistorySyncAtRef.current = cachedHist.fetchedAt;
+          return;
+        }
+      }
+      try {
+        const { refreshHistory: cloudHistory, masterChangeHistory: cloudMasterHist } =
+          await fetchRefreshHistoryOnce(30);
+        const fetchedAt = Date.now();
+        setRefreshHistory(cloudHistory);
+        saveRefreshHistory(cloudHistory);
+        setMasterChangeHistory(cloudMasterHist);
+        saveMasterChangeHistory(cloudMasterHist);
+        await saveCloudHistoryCache(cloudHistory, cloudMasterHist, fetchedAt);
+        lastHistorySyncAtRef.current = fetchedAt;
+        broadcastCloudSyncEvent({ type: 'history_updated', fetchedAt });
+      } catch (err) {
+        handleCloudMutationError(err);
+      }
+    },
+    [authUser, cloudQuotaPaused, handleCloudMutationError]
+  );
+
+  // Lazy one-time fetcher for Recycle Bin (5-min IndexedDB TTL; only runs when Recycle Bin tab is opened)
+  const syncRecycleBinFromCloud = useCallback(
+    async (force = false) => {
+      if (!authUser || !authUser.emailVerified || cloudQuotaPaused) return;
+      const now = Date.now();
+      if (!force && now - lastRecycleSyncAtRef.current < CLOUD_LAZY_SECTION_TTL_MS) {
+        return;
+      }
+      if (!force) {
+        const cachedBin = await loadCloudRecycleCache();
+        if (cachedBin && now - cachedBin.fetchedAt < CLOUD_LAZY_SECTION_TTL_MS) {
+          setRecycleBinNeedsRulesPublish(!cachedBin.cloudAvailable);
+          setRecycleBin((prev) => {
+            const inPlaceOnly = prev.filter((b) => b.id.startsWith('inplace_'));
+            const merged = [...cachedBin.items, ...inPlaceOnly].sort((a, b) =>
+              b.deletedAt.localeCompare(a.deletedAt)
+            );
+            saveRecycleBin(merged);
+            return merged;
+          });
+          lastRecycleSyncAtRef.current = cachedBin.fetchedAt;
+          return;
+        }
+      }
+      try {
+        const res = await fetchRecycleBinOnce(30);
+        const fetchedAt = Date.now();
+        setRecycleBinNeedsRulesPublish(!res.cloudAvailable);
+        if (res.cloudAvailable) {
+          setRecycleBin((prev) => {
+            const inPlaceOnly = prev.filter((b) => b.id.startsWith('inplace_'));
+            const merged = [...res.items, ...inPlaceOnly].sort((a, b) =>
+              b.deletedAt.localeCompare(a.deletedAt)
+            );
+            saveRecycleBin(merged);
+            return merged;
+          });
+        }
+        await saveCloudRecycleCache(res.items, res.cloudAvailable, fetchedAt);
+        lastRecycleSyncAtRef.current = fetchedAt;
+        broadcastCloudSyncEvent({ type: 'recycle_updated', fetchedAt });
+      } catch (err) {
+        handleCloudMutationError(err);
+      }
+    },
+    [authUser, cloudQuotaPaused, handleCloudMutationError]
+  );
+
+  // TTL-gated master + catalog pull (0 reads if IndexedDB cache is fresh within 3 minutes)
+  const syncMasterAndCatalogFromCloud = useCallback(
+    async (force = false) => {
+      if (!authUser || !authUser.emailVerified || cloudQuotaPaused) return;
+      if (masterSyncInFlightRef.current) return;
+
+      const now = Date.now();
+      if (!force) {
+        const cachedMaster = await loadCloudMasterCache();
+        if (cachedMaster && now - cachedMaster.fetchedAt < CLOUD_MASTER_TTL_MS) {
+          lastMasterSyncAtRef.current = cachedMaster.fetchedAt;
+          const rev = cachedMaster.catalogRevision || '';
+          if (!cachedMaster.catalogReady || !rev || loadedCatalogRevisionRef.current === rev) {
+            return;
+          }
+          await syncCatalogFromRevision(cachedMaster);
+          return;
+        }
+      }
+
+      masterSyncInFlightRef.current = true;
+      try {
+        const cfg = await fetchMasterConfigOnce(DEFAULT_STD_DATABASE);
+        if (cfg) {
+          await applyMasterConfigFromCloud(cfg, Date.now(), true);
+        }
+      } catch (err) {
+        handleCloudMutationError(err);
+      } finally {
+        masterSyncInFlightRef.current = false;
+      }
+    },
+    [
+      applyMasterConfigFromCloud,
+      authUser,
+      cloudQuotaPaused,
+      handleCloudMutationError,
+      syncCatalogFromRevision,
+    ]
   );
 
   // Hydrate offline workspace from IndexedDB (and purge any legacy localStorage keys)
@@ -445,19 +682,77 @@ export default function App() {
         setCloudReady(false);
         setPageIndex(0);
         loadedCatalogRevisionRef.current = '';
+        lastMasterSyncAtRef.current = 0;
+        lastHistorySyncAtRef.current = 0;
+        lastRecycleSyncAtRef.current = 0;
       }
     });
     return () => unsubAuth();
   }, []);
 
-  // Firestore shared cross-account subscriptions + low-read catalog sync
+  // Cross-tab BroadcastChannel sync so multiple open tabs share IndexedDB updates with 0 extra reads
+  useEffect(() => {
+    if (!idbReady) return;
+    return subscribeCrossTabCloudSync((msg) => {
+      if (msg.type === 'master_updated') {
+        void loadCloudMasterCache().then((cached) => {
+          if (!cached || cached.fetchedAt <= lastMasterSyncAtRef.current) return;
+          lastMasterSyncAtRef.current = cached.fetchedAt;
+          localSnapshotRef.current.stdDb = cached.stdDb;
+          localSnapshotRef.current.autoCutList = cached.autoCutList;
+          localSnapshotRef.current.feederList = cached.feederList;
+          setStdDb(cached.stdDb);
+          setAutoCutList(cached.autoCutList);
+          setFeederList(cached.feederList);
+          if (typeof cached.pendingMasterSync === 'boolean') {
+            localSnapshotRef.current.hasPendingMasterChanges = cached.pendingMasterSync;
+            setHasPendingMasterChanges(cached.pendingMasterSync);
+          }
+          if (cached.catalogRevision && cached.catalogRevision !== loadedCatalogRevisionRef.current) {
+            void loadCloudCatalogCache().then((cat) => {
+              if (cat && cat.revision === cached.catalogRevision) {
+                loadedCatalogRevisionRef.current = cat.revision;
+                localSnapshotRef.current.cloudCatalogEntries = cat.entries;
+                setCloudCatalogEntries(cat.entries);
+                setCloudCatalogShardCount(cached.catalogShardCount ?? 1);
+              }
+            });
+          }
+        });
+      } else if (msg.type === 'catalog_updated') {
+        void loadCloudCatalogCache().then((cat) => {
+          if (!cat || cat.revision === loadedCatalogRevisionRef.current) return;
+          loadedCatalogRevisionRef.current = cat.revision;
+          localSnapshotRef.current.cloudCatalogEntries = cat.entries;
+          localSnapshotRef.current.cloudCatalogShardCount = msg.shardCount;
+          setCloudCatalogEntries(cat.entries);
+          setCloudCatalogShardCount(msg.shardCount);
+        });
+      } else if (msg.type === 'history_updated') {
+        void loadCloudHistoryCache().then((hist) => {
+          if (!hist || hist.fetchedAt <= lastHistorySyncAtRef.current) return;
+          lastHistorySyncAtRef.current = hist.fetchedAt;
+          setRefreshHistory(hist.refreshHistory);
+          setMasterChangeHistory(hist.masterChangeHistory);
+        });
+      } else if (msg.type === 'recycle_updated') {
+        void loadCloudRecycleCache().then((bin) => {
+          if (!bin || bin.fetchedAt <= lastRecycleSyncAtRef.current) return;
+          lastRecycleSyncAtRef.current = bin.fetchedAt;
+          setRecycleBinNeedsRulesPublish(!bin.cloudAvailable);
+          setRecycleBin(bin.items);
+        });
+      }
+    });
+  }, [idbReady]);
+
+  // Refresh-resistant quota-minimal cloud bootstrap (ZERO always-on onSnapshot fanout; 0 reads on F5 within TTL!)
   useEffect(() => {
     if (!idbReady || !authReady || !authUser || !authUser.emailVerified) {
       return;
     }
 
     let cancelled = false;
-    const unsubs: (() => void)[] = [];
 
     if (cloudQuotaPaused) {
       void loadCloudCatalogCache().then((cachedCat) => {
@@ -473,85 +768,96 @@ export default function App() {
 
     const setupCloud = async () => {
       try {
-        // Pre-warm catalog immediately from IndexedDB (0 reads!) while Firestore connects
-        const cachedCat = await loadCloudCatalogCache();
-        if (!cancelled && cachedCat && cachedCat.entries.length > 0) {
+        // 1. Pre-warm EVERYTHING instantly from IndexedDB (0 Firestore reads!)
+        const [cachedMaster, cachedCat, cachedHist, cachedBin] = await Promise.all([
+          loadCloudMasterCache(),
+          loadCloudCatalogCache(),
+          loadCloudHistoryCache(),
+          loadCloudRecycleCache(),
+        ]);
+        if (cancelled) return;
+
+        if (cachedCat && cachedCat.entries.length > 0) {
+          localSnapshotRef.current.cloudCatalogEntries = cachedCat.entries;
           setCloudCatalogEntries(cachedCat.entries);
           loadedCatalogRevisionRef.current = cachedCat.revision;
         }
-
-        const snap = localSnapshotRef.current;
-        const { recycleBinCloudAvailable } = await initializeCloudWorkspace(authUser, {
-          stdDb: snap.stdDb,
-          autoCutList: snap.autoCutList,
-          feederList: snap.feederList,
-          records: snap.localRecords,
-          refreshHistory: snap.refreshHistory,
-          recycleBin: snap.recycleBin,
-          lastPicName: getGoogleUserDisplayName(authUser) || loadLastPicName(),
-          pendingMasterSync: snap.hasPendingMasterChanges,
-        });
-
-        if (cancelled) return;
-
-        setRecycleBinNeedsRulesPublish(!recycleBinCloudAvailable);
-
-        unsubs.push(
-          subscribeMasterConfig(
-            DEFAULT_STD_DATABASE,
-            (cfg) => {
-              if (!cfg) return;
-              localSnapshotRef.current.stdDb = cfg.stdDb;
-              localSnapshotRef.current.autoCutList = cfg.autoCutList;
-              localSnapshotRef.current.feederList = cfg.feederList;
-              setStdDb(cfg.stdDb);
-              saveStdDatabase(cfg.stdDb);
-              setAutoCutList(cfg.autoCutList);
-              saveAutoCutList(cfg.autoCutList);
-              setFeederList(cfg.feederList);
-              saveFeederList(cfg.feederList);
-              if (typeof cfg.pendingMasterSync === 'boolean') {
-                setHasPendingMasterChanges(cfg.pendingMasterSync);
-                savePendingMasterSync(cfg.pendingMasterSync);
-              }
-              void syncCatalogFromRevision(cfg);
-            },
-            handleCloudMutationError
-          )
-        );
-
-        unsubs.push(
-          subscribeRefreshHistory(
-            (cloudHistory) => {
-              setRefreshHistory(cloudHistory);
-              saveRefreshHistory(cloudHistory);
-            },
-            handleCloudMutationError,
-            (cloudMasterHist) => {
-              setMasterChangeHistory(cloudMasterHist);
-              saveMasterChangeHistory(cloudMasterHist);
-            }
-          )
-        );
-
-        if (recycleBinCloudAvailable) {
-          unsubs.push(
-            subscribeRecycleBin(
-              (cloudBinItems) => {
-                setRecycleBin((prev) => {
-                  const inPlaceOnly = prev.filter((b) => b.id.startsWith('inplace_'));
-                  const merged = [...cloudBinItems, ...inPlaceOnly].sort((a, b) =>
-                    b.deletedAt.localeCompare(a.deletedAt)
-                  );
-                  saveRecycleBin(merged);
-                  return merged;
-                });
-              },
-              handleCloudMutationError
-            )
-          );
+        if (cachedMaster) {
+          localSnapshotRef.current.stdDb = cachedMaster.stdDb;
+          localSnapshotRef.current.autoCutList = cachedMaster.autoCutList;
+          localSnapshotRef.current.feederList = cachedMaster.feederList;
+          setStdDb(cachedMaster.stdDb);
+          setAutoCutList(cachedMaster.autoCutList);
+          setFeederList(cachedMaster.feederList);
+          if (typeof cachedMaster.pendingMasterSync === 'boolean') {
+            localSnapshotRef.current.hasPendingMasterChanges = cachedMaster.pendingMasterSync;
+            setHasPendingMasterChanges(cachedMaster.pendingMasterSync);
+          }
+          if (typeof cachedMaster.catalogShardCount === 'number') {
+            localSnapshotRef.current.cloudCatalogShardCount = cachedMaster.catalogShardCount;
+            setCloudCatalogShardCount(cachedMaster.catalogShardCount);
+          }
+          lastMasterSyncAtRef.current = cachedMaster.fetchedAt;
+        }
+        if (cachedHist) {
+          setRefreshHistory(cachedHist.refreshHistory);
+          setMasterChangeHistory(cachedHist.masterChangeHistory);
+          lastHistorySyncAtRef.current = cachedHist.fetchedAt;
+        }
+        if (cachedBin) {
+          setRecycleBinNeedsRulesPublish(!cachedBin.cloudAvailable);
+          setRecycleBin(cachedBin.items);
+          lastRecycleSyncAtRef.current = cachedBin.fetchedAt;
         }
 
+        // 2. One-time per-24h workspace check (0 Firestore reads on F5 reloads!)
+        const snap = localSnapshotRef.current;
+        const initRes = await initializeCloudWorkspace(
+          authUser,
+          {
+            stdDb: snap.stdDb,
+            autoCutList: snap.autoCutList,
+            feederList: snap.feederList,
+            records: snap.localRecords,
+            refreshHistory: snap.refreshHistory,
+            recycleBin: snap.recycleBin,
+            lastPicName: getGoogleUserDisplayName(authUser) || loadLastPicName(),
+            pendingMasterSync: snap.hasPendingMasterChanges,
+          },
+          { skipIfCached: cloudRetryNonce === 0 }
+        );
+        if (cancelled) return;
+
+        if (!initRes.recycleBinCloudAvailable) {
+          setRecycleBinNeedsRulesPublish(true);
+        }
+
+        // 3. Reuse masterConfig if init just loaded it; otherwise honor 3-min IndexedDB TTL (0 reads on F5!)
+        const isForceRetry = cloudRetryNonce > 0;
+        const isMasterCacheFresh =
+          !isForceRetry &&
+          Boolean(cachedMaster) &&
+          Date.now() - (cachedMaster?.fetchedAt ?? 0) < CLOUD_MASTER_TTL_MS;
+
+        if (initRes.masterConfig) {
+          await applyMasterConfigFromCloud(initRes.masterConfig, Date.now(), true);
+        } else if (isMasterCacheFresh && cachedMaster) {
+          // Master cache is still fresh (<3 min): 0 Firestore reads for masterConfigs/shared!
+          // Only fetch assyCatalog if local catalog cache doesn't match the cached revision yet.
+          const rev = cachedMaster.catalogRevision || '';
+          if (cachedMaster.catalogReady && rev && loadedCatalogRevisionRef.current !== rev) {
+            await syncCatalogFromRevision(cachedMaster);
+          } else if (!cachedMaster.catalogReady) {
+            await syncCatalogFromRevision(cachedMaster);
+          }
+        } else {
+          const liveMaster = await fetchMasterConfigOnce(DEFAULT_STD_DATABASE);
+          if (!cancelled && liveMaster) {
+            await applyMasterConfigFromCloud(liveMaster, Date.now(), true);
+          }
+        }
+
+        if (cancelled) return;
         setCloudReady(true);
         setCloudNotice(null);
       } catch (err) {
@@ -565,9 +871,49 @@ export default function App() {
 
     return () => {
       cancelled = true;
-      unsubs.forEach((fn) => fn());
     };
-  }, [idbReady, authReady, authUser, cloudQuotaPaused, cloudRetryNonce, handleCloudMutationError, syncCatalogFromRevision]);
+  }, [
+    idbReady,
+    authReady,
+    authUser,
+    cloudQuotaPaused,
+    cloudRetryNonce,
+    applyMasterConfigFromCloud,
+    handleCloudMutationError,
+    syncCatalogFromRevision,
+  ]);
+
+  // Lazy-fetch Recycle Bin ONLY when the user actually navigates to the Recycle Bin tab (and cache is stale)
+  useEffect(() => {
+    if (activeTab === 'recycle_bin' && isCloudActive) {
+      void syncRecycleBinFromCloud(false);
+    }
+  }, [activeTab, isCloudActive, syncRecycleBinFromCloud]);
+
+  // Visibility-aware soft refresh when user returns to an idle tab after TTL expires (with anti-stampede jitter)
+  useEffect(() => {
+    if (!isCloudActive || cloudQuotaPaused) return;
+    let jitterTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const handleVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastMasterSyncAtRef.current < CLOUD_MASTER_TTL_MS) return;
+      if (jitterTimer) clearTimeout(jitterTimer);
+      const jitterMs = 300 + Math.floor(Math.random() * 900);
+      jitterTimer = setTimeout(() => {
+        jitterTimer = null;
+        if (document.visibilityState === 'visible') {
+          void syncMasterAndCatalogFromCloud(false);
+        }
+      }, jitterMs);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      if (jitterTimer) clearTimeout(jitterTimer);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [cloudQuotaPaused, isCloudActive, syncMasterAndCatalogFromCloud]);
 
   // Automatically retry cloud sync when browser regains connectivity
   useEffect(() => {
@@ -580,6 +926,33 @@ export default function App() {
     return () => window.removeEventListener('online', handleOnline);
   }, [authUser, cloudQuotaPaused, cloudReady]);
 
+  // Explicit on-demand Cloud Sync button handler (15s anti-spam cooldown)
+  const handleManualCloudSync = async () => {
+    if (!authUser || !authUser.emailVerified || isManualCloudSyncing) return;
+    const now = Date.now();
+    if (now - lastManualSyncClickAtRef.current < 15_000) {
+      showToast('Data baru saja disinkronkan. Tunggu beberapa detik sebelum menyinkronkan ulang.', 'info');
+      return;
+    }
+    lastManualSyncClickAtRef.current = now;
+    setIsManualCloudSyncing(true);
+    setCloudQuotaPaused(false);
+    setCloudNotice(null);
+    try {
+      await syncMasterAndCatalogFromCloud(true);
+      if (activeTab === 'recycle_bin') {
+        await syncRecycleBinFromCloud(true);
+      }
+      if (historyModalOpen || masterHistoryModal.open) {
+        await syncHistoryFromCloud(true);
+      }
+      setCloudReady(true);
+      showToast('Data terbaru berhasil disinkronkan dari Firebase.');
+    } finally {
+      setIsManualCloudSyncing(false);
+    }
+  };
+
   const handleGoogleSignIn = async () => {
     setAuthBusy(true);
     setCloudQuotaPaused(false);
@@ -588,7 +961,32 @@ export default function App() {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.includes('popup-closed-by-user')) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      const host = typeof window !== 'undefined' ? window.location.hostname : '';
+
+      if (code === 'auth/popup-closed-by-user' || msg.includes('popup-closed-by-user')) {
+        return;
+      }
+      if (code === 'auth/unauthorized-domain' || msg.includes('unauthorized-domain')) {
+        setCloudNotice(
+          `Domain "${host}" belum diizinkan di Firebase Authentication. Tambahkan "${host}" di Firebase Console → Authentication → Settings → Authorized domains.`
+        );
+      } else if (code === 'auth/operation-not-allowed' || msg.includes('operation-not-allowed')) {
+        setCloudNotice(
+          'Provider Login Google belum diaktifkan di Firebase Console → Authentication → Sign-in method.'
+        );
+      } else if (code === 'auth/popup-blocked' || msg.includes('popup-blocked')) {
+        setCloudNotice(
+          'Pop-up login Google diblokir oleh browser. Izinkan pop-up untuk situs ini lalu coba masuk lagi.'
+        );
+      } else if (code === 'auth/invalid-api-key' || msg.includes('invalid-api-key')) {
+        setCloudNotice(
+          'Konfigurasi VITE_FIREBASE_API_KEY belum terbaca. Pastikan environment variable Firebase sudah terpasang saat build/dev.'
+        );
+      } else {
         setCloudNotice(`Gagal masuk Google: ${msg}`);
       }
     } finally {
@@ -633,7 +1031,9 @@ export default function App() {
         snap.autoCutList,
         snap.feederList,
         snap.hasPendingMasterChanges
-      ).catch(handleCloudMutationError);
+      )
+        .then(() => persistMasterCacheSnapshot(undefined, Date.now(), true))
+        .catch(handleCloudMutationError);
     };
     if (immediate) {
       flush();
@@ -641,20 +1041,15 @@ export default function App() {
       masterCloudTimerRef.current = setTimeout(() => {
         masterCloudTimerRef.current = null;
         flush();
-      }, 350);
+      }, 1500);
     }
   };
 
+  // Updates pendingMasterSync locally; saveMasterConfigToCloud persists it in the same single write (eliminates double-writes!)
   const markMasterChanged = () => {
     setHasPendingMasterChanges(true);
     localSnapshotRef.current.hasPendingMasterChanges = true;
     savePendingMasterSync(true);
-    if (isCloudActive && cloudActor && authUser) {
-      void updateSharedPendingMasterSyncInCloud(cloudActor, true).catch(handleCloudMutationError);
-      void updateUserPreferencesInCloud(authUser.uid, { pendingMasterSync: true }).catch(
-        handleCloudMutationError
-      );
-    }
   };
 
   const handleSaveStdDb = (nextDb: StdDatabase) => {
@@ -690,6 +1085,8 @@ export default function App() {
     setMasterChangeHistory((prev) => {
       const next = [...stampedEntries, ...prev];
       saveMasterChangeHistory(next);
+      void saveCloudHistoryCache(localSnapshotRef.current.refreshHistory, next);
+      broadcastCloudSyncEvent({ type: 'history_updated', fetchedAt: Date.now() });
       return next;
     });
     const pic = stampedEntries[0]?.responsibleName;
@@ -701,11 +1098,6 @@ export default function App() {
       stampedEntries.forEach((entry) => {
         void createMasterChangeHistoryInCloud(uid, entry).catch(handleCloudMutationError);
       });
-      if (pic) {
-        void updateUserPreferencesInCloud(uid, { lastPicName: pic }).catch(
-          handleCloudMutationError
-        );
-      }
     }
   };
 
@@ -722,6 +1114,8 @@ export default function App() {
     setMasterChangeHistory((prev) => {
       const next = prev.filter((e) => e.id !== id);
       saveMasterChangeHistory(next);
+      void saveCloudHistoryCache(localSnapshotRef.current.refreshHistory, next);
+      broadcastCloudSyncEvent({ type: 'history_updated', fetchedAt: Date.now() });
       return next;
     });
     if (isCloudActive && authUser) {
@@ -734,6 +1128,8 @@ export default function App() {
     const ids = masterChangeHistory.map((e) => e.id);
     setMasterChangeHistory([]);
     saveMasterChangeHistory([]);
+    void saveCloudHistoryCache(localSnapshotRef.current.refreshHistory, []);
+    broadcastCloudSyncEvent({ type: 'history_updated', fetchedAt: Date.now() });
     if (isCloudActive && authUser) {
       void clearMasterChangeHistoryInCloud(ids).catch(handleCloudMutationError);
     }
@@ -767,13 +1163,19 @@ export default function App() {
           localSnapshotRef.current.cloudCatalogShardCount = shardCount;
           setCloudCatalogShardCount(shardCount);
           await saveCloudCatalogCache(revision, next);
+          await persistMasterCacheSnapshot(
+            { catalogRevision: revision, catalogReady: true, catalogShardCount: shardCount },
+            Date.now(),
+            false
+          );
+          broadcastCloudSyncEvent({ type: 'catalog_updated', revision, shardCount });
         } catch (err) {
           handleCloudMutationError(err);
         }
       }
       return next;
     },
-    [cloudActor, handleCloudMutationError, isCloudActive]
+    [cloudActor, handleCloudMutationError, isCloudActive, persistMasterCacheSnapshot]
   );
 
   // Conflict-free atomic delta catalog sync for concurrent multi-user edits/deletes/refreshes
@@ -822,6 +1224,12 @@ export default function App() {
           setCloudCatalogEntries(serverMerged);
           setCloudCatalogShardCount(shardCount);
           await saveCloudCatalogCache(revision, serverMerged);
+          await persistMasterCacheSnapshot(
+            { catalogRevision: revision, catalogReady: true, catalogShardCount: shardCount },
+            Date.now(),
+            false
+          );
+          broadcastCloudSyncEvent({ type: 'catalog_updated', revision, shardCount });
           return serverMerged;
         } catch (err) {
           handleCloudMutationError(err);
@@ -829,10 +1237,10 @@ export default function App() {
       }
       return optimisticNext;
     },
-    [cloudActor, handleCloudMutationError, isCloudActive]
+    [cloudActor, handleCloudMutationError, isCloudActive, persistMasterCacheSnapshot]
   );
 
-  // Lazy per-ID hydration using IndexedDB detail cache first + in-flight request deduplication
+  // Lazy per-ID hydration using versioned IndexedDB detail cache first + in-flight request deduplication
   const ensureFullAssyRecords = useCallback(
     async (records: AssyRecord[]): Promise<AssyRecord[]> => {
       if (!isCloudActive || records.length === 0) {
@@ -848,15 +1256,30 @@ export default function App() {
       }
 
       const snap = localSnapshotRef.current;
-      const cacheMap = await loadCloudDetailCacheMap();
+      const [cacheMap, versionMap] = await Promise.all([
+        loadCloudDetailCacheMap(),
+        loadCloudDetailVersionMap(),
+      ]);
       const resolvedMap = new Map<string, AssyRecord>();
+      const stubVersionByDocId: Record<string, string> = {};
       const missingIds: string[] = [];
       const awaitingInFlight: { id: string; promise: Promise<AssyRecord | null> }[] = [];
 
       needHydration.forEach((stub) => {
         const docId = toSharedDocId(stub.id, 'assy');
+        if (stub.updatedAt) {
+          stubVersionByDocId[docId] = stub.updatedAt;
+          stubVersionByDocId[stub.id] = stub.updatedAt;
+        }
         const cached = cacheMap[docId] || cacheMap[stub.id];
-        if (cached && !cached._isCatalogStub && cached.updatedAt === stub.updatedAt) {
+        const cachedVer = versionMap[docId] || versionMap[stub.id] || '';
+        const isFresh =
+          Boolean(cached && !cached._isCatalogStub) &&
+          (!stub.updatedAt ||
+            cached.updatedAt === stub.updatedAt ||
+            cachedVer === stub.updatedAt);
+
+        if (isFresh && cached) {
           resolvedMap.set(stub.id, cached);
           resolvedMap.set(docId, cached);
         } else {
@@ -916,7 +1339,7 @@ export default function App() {
         }
 
         if (fetched.length > 0) {
-          await putCloudDetailCacheRecords(fetched);
+          await putCloudDetailCacheRecords(fetched, stubVersionByDocId);
           fetched.forEach((rec) => {
             resolvedMap.set(rec.id, rec);
             resolvedMap.set(toSharedDocId(rec.id, 'assy'), rec);
@@ -1033,13 +1456,13 @@ export default function App() {
     setPageIndex(0);
   };
 
-  const handleOpenRefreshModal = async (options?: {
+  const handleOpenRefreshModal = (options?: {
     applyDefaultLot?: boolean;
     selectAll?: boolean;
   }) => {
     setRefreshNotice(null);
-    const allRecs = await handleFetchAllAssyRecords();
-    setRefreshModalRecords(allRecs);
+    // Open immediately from catalog stubs (0 Firestore reads!); selected Assys are hydrated lazily on start
+    setRefreshModalRecords(allActiveRecords);
     setRefreshModalOptions({
       applyDefaultLot: Boolean(options?.applyDefaultLot),
       selectAll: Boolean(options?.selectAll),
@@ -1067,6 +1490,8 @@ export default function App() {
     setRefreshHistory((prev) => {
       const next = [stampedEntry, ...prev];
       saveRefreshHistory(next);
+      void saveCloudHistoryCache(next, masterChangeHistory);
+      broadcastCloudSyncEvent({ type: 'history_updated', fetchedAt: Date.now() });
       return next;
     });
 
@@ -1092,14 +1517,10 @@ export default function App() {
         handleCloudMutationError
       );
       if (shouldClearPending) {
-        void updateSharedPendingMasterSyncInCloud(cloudActor, false).catch(
-          handleCloudMutationError
-        );
+        void updateSharedPendingMasterSyncInCloud(cloudActor, false)
+          .then(() => persistMasterCacheSnapshot({ pendingMasterSync: false }, Date.now(), true))
+          .catch(handleCloudMutationError);
       }
-      void updateUserPreferencesInCloud(authUser.uid, {
-        lastPicName: stampedEntry.responsibleName,
-        ...(shouldClearPending ? { pendingMasterSync: false } : {}),
-      }).catch(handleCloudMutationError);
     }
 
     const noticeMsg =
@@ -1131,6 +1552,8 @@ export default function App() {
       setRecycleBin((prev) => {
         const next = [...binItems, ...prev];
         saveRecycleBin(next);
+        void saveCloudRecycleCache(next);
+        broadcastCloudSyncEvent({ type: 'recycle_updated', fetchedAt: Date.now() });
         return next;
       });
       if (useDedicatedCloudBin && authUser) {
@@ -1162,6 +1585,8 @@ export default function App() {
       setRecycleBin((prev) => {
         const next = [...binItems, ...prev];
         saveRecycleBin(next);
+        void saveCloudRecycleCache(next);
+        broadcastCloudSyncEvent({ type: 'recycle_updated', fetchedAt: Date.now() });
         return next;
       });
       if (useDedicatedCloudBin && authUser) {
@@ -1187,11 +1612,15 @@ export default function App() {
     setRefreshHistory((prev) => {
       const next = prev.filter((e) => e.id !== id);
       saveRefreshHistory(next);
+      void saveCloudHistoryCache(next, masterChangeHistory);
+      broadcastCloudSyncEvent({ type: 'history_updated', fetchedAt: Date.now() });
       return next;
     });
     setRecycleBin((prev) => {
       const next = [scopedBinItem, ...prev];
       saveRecycleBin(next);
+      void saveCloudRecycleCache(next);
+      broadcastCloudSyncEvent({ type: 'recycle_updated', fetchedAt: Date.now() });
       return next;
     });
 
@@ -1218,9 +1647,13 @@ export default function App() {
 
     setRefreshHistory([]);
     saveRefreshHistory([]);
+    void saveCloudHistoryCache([], masterChangeHistory);
+    broadcastCloudSyncEvent({ type: 'history_updated', fetchedAt: Date.now() });
     setRecycleBin((prev) => {
       const next = [...pairs.map((p) => p.binItem), ...prev];
       saveRecycleBin(next);
+      void saveCloudRecycleCache(next);
+      broadcastCloudSyncEvent({ type: 'recycle_updated', fetchedAt: Date.now() });
       return next;
     });
 
@@ -1405,6 +1838,8 @@ export default function App() {
     setRecycleBin((prev) => {
       const next = [scopedBinItem, ...prev.filter((b) => b.id !== scopedBinItem.id)];
       saveRecycleBin(next);
+      void saveCloudRecycleCache(next);
+      broadcastCloudSyncEvent({ type: 'recycle_updated', fetchedAt: Date.now() });
       return next;
     });
 
@@ -1426,6 +1861,8 @@ export default function App() {
       setRecycleBin((prev) => {
         const next = prev.filter((b) => b.id !== item.id);
         saveRecycleBin(next);
+        void saveCloudRecycleCache(next);
+        broadcastCloudSyncEvent({ type: 'recycle_updated', fetchedAt: Date.now() });
         return next;
       });
     };
@@ -1511,6 +1948,8 @@ export default function App() {
           : restoredEntry;
         const next = [finalEntry, ...prev];
         saveRefreshHistory(next);
+        void saveCloudHistoryCache(next, masterChangeHistory);
+        broadcastCloudSyncEvent({ type: 'history_updated', fetchedAt: Date.now() });
         return next;
       });
 
@@ -1545,6 +1984,7 @@ export default function App() {
       if (isCloudActive && cloudActor) {
         const snap = localSnapshotRef.current;
         void saveMasterConfigToCloud(cloudActor, snap.stdDb, snap.autoCutList, snap.feederList, true)
+          .then(() => persistMasterCacheSnapshot(undefined, Date.now(), true))
           .then(() =>
             useDedicatedCloudBin ? permanentlyDeleteRecycleBinItemFromCloud(item.id) : undefined
           )
@@ -1569,6 +2009,7 @@ export default function App() {
       if (isCloudActive && cloudActor) {
         const snap = localSnapshotRef.current;
         void saveMasterConfigToCloud(cloudActor, snap.stdDb, snap.autoCutList, snap.feederList, true)
+          .then(() => persistMasterCacheSnapshot(undefined, Date.now(), true))
           .then(() =>
             useDedicatedCloudBin ? permanentlyDeleteRecycleBinItemFromCloud(item.id) : undefined
           )
@@ -1583,6 +2024,8 @@ export default function App() {
     setRecycleBin((prev) => {
       const next = prev.filter((b) => b.id !== binId);
       saveRecycleBin(next);
+      void saveCloudRecycleCache(next);
+      broadcastCloudSyncEvent({ type: 'recycle_updated', fetchedAt: Date.now() });
       return next;
     });
     if (isCloudActive && authUser) {
@@ -1603,6 +2046,8 @@ export default function App() {
       .map((b) => b.id);
     setRecycleBin([]);
     saveRecycleBin([]);
+    void saveCloudRecycleCache([]);
+    broadcastCloudSyncEvent({ type: 'recycle_updated', fetchedAt: Date.now() });
     if (isCloudActive && authUser) {
       inPlaceTargets.forEach((t) => {
         void permanentlyDeleteInPlaceAssyInCloud(t.originalId).catch(handleCloudMutationError);
@@ -1735,6 +2180,18 @@ export default function App() {
                     {currentUserName || authUser.email}
                   </span>
                 </div>
+                <button
+                  type="button"
+                  disabled={isManualCloudSyncing || authBusy}
+                  onClick={() => void handleManualCloudSync()}
+                  title="Sinkronkan data terbaru dari Firebase"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50 hover:text-[#1E3A8A] transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${isManualCloudSyncing ? 'animate-spin text-[#1E3A8A]' : ''}`}
+                  />
+                  <span className="hidden xl:inline">Sinkronkan</span>
+                </button>
                 <button
                   type="button"
                   disabled={authBusy}
@@ -2077,11 +2534,15 @@ export default function App() {
               isCloudActive={isCloudActive}
               externalNotice={refreshNotice}
               onDismissExternalNotice={() => setRefreshNotice(null)}
-              onOpenRefreshModal={() => void handleOpenRefreshModal()}
-              onOpenHistoryModal={() => setHistoryModalOpen(true)}
-              onOpenManualEditHistory={() =>
-                setMasterHistoryModal({ open: true, category: 'assy_manual_edit' })
-              }
+              onOpenRefreshModal={() => handleOpenRefreshModal()}
+              onOpenHistoryModal={() => {
+                setHistoryModalOpen(true);
+                void syncHistoryFromCloud(false);
+              }}
+              onOpenManualEditHistory={() => {
+                setMasterHistoryModal({ open: true, category: 'assy_manual_edit' });
+                void syncHistoryFromCloud(false);
+              }}
               onOpenRecycleBin={() => setActiveTab('recycle_bin')}
               onOpenDetail={(rec) => void ensureFullAssyRecord(rec).then((full) => setDetailRecord(full))}
               onOpenDailySummaryPdf={(recs) =>
@@ -2121,11 +2582,12 @@ export default function App() {
                 ).length
               }
               onCommitStdBulkEdit={handleCommitStdBulkEdit}
-              onOpenMasterHistory={(cat) =>
-                setMasterHistoryModal({ open: true, category: cat })
-              }
+              onOpenMasterHistory={(cat) => {
+                setMasterHistoryModal({ open: true, category: cat });
+                void syncHistoryFromCloud(false);
+              }}
               onApplyLotAndRefreshAll={() =>
-                void handleOpenRefreshModal({ applyDefaultLot: true, selectAll: true })
+                handleOpenRefreshModal({ applyDefaultLot: true, selectAll: true })
               }
             />
           )}
@@ -2141,9 +2603,10 @@ export default function App() {
               feederHistoryCount={
                 masterChangeHistory.filter((e) => e.category === 'feeder').length
               }
-              onOpenMasterHistory={(cat) =>
-                setMasterHistoryModal({ open: true, category: cat })
-              }
+              onOpenMasterHistory={(cat) => {
+                setMasterHistoryModal({ open: true, category: cat });
+                void syncHistoryFromCloud(false);
+              }}
               onCommitAutoCutChange={handleCommitAutoCutChange}
               onCommitFeederChange={handleCommitFeederChange}
             />
@@ -2260,6 +2723,7 @@ export default function App() {
           lockedPicName={currentUserName || undefined}
           initialApplyDefaultLot={refreshModalOptions.applyDefaultLot}
           initialSelectAll={refreshModalOptions.selectAll}
+          onEnsureFullRecords={ensureFullAssyRecords}
           onCompleteRefresh={handleCompleteRefresh}
           onPrintPdf={(entry) => setPdfHistoryEntry(entry)}
           onCancelAll={() => {

@@ -10,6 +10,7 @@ import {
   upgradeAssemblyStdParams,
 } from '../data/defaultStdDb';
 import { calculateUmh } from '../engine/umhCalculator';
+import { FIREBASE_PROJECT_ID, FIRESTORE_DATABASE_ID } from '../lib/firebase';
 import {
   AssyCatalogEntry,
   AssyInputPayload,
@@ -454,9 +455,22 @@ export function saveMasterChangeHistory(entries: MasterChangeHistoryEntry[]): vo
   void idbSet(KEY_MASTER_HISTORY, entries);
 }
 
-const KEY_CLOUD_CATALOG = 'wh_cloud_assy_catalog_v1';
-const KEY_CLOUD_DETAIL_CACHE = 'wh_cloud_assy_details_v1';
-const MAX_DETAIL_CACHE_RECORDS = 250;
+const CLOUD_CACHE_SCOPE = `${FIREBASE_PROJECT_ID || 'local'}_${FIRESTORE_DATABASE_ID || 'default'}`;
+const KEY_CLOUD_CATALOG = `wh_cloud_assy_catalog_v2_${CLOUD_CACHE_SCOPE}`;
+const KEY_CLOUD_DETAIL_CACHE = `wh_cloud_assy_details_v2_${CLOUD_CACHE_SCOPE}`;
+const KEY_CLOUD_DETAIL_VERSIONS = `wh_cloud_assy_detail_ver_v2_${CLOUD_CACHE_SCOPE}`;
+const KEY_CLOUD_MASTER_CACHE = `wh_cloud_master_v2_${CLOUD_CACHE_SCOPE}`;
+const KEY_CLOUD_HISTORY_CACHE = `wh_cloud_history_v2_${CLOUD_CACHE_SCOPE}`;
+const KEY_CLOUD_RECYCLE_CACHE = `wh_cloud_recycle_v2_${CLOUD_CACHE_SCOPE}`;
+
+// Backward-compatible legacy keys (fallback read on first boot after upgrade so existing cache isn't lost)
+const LEGACY_KEY_CLOUD_CATALOG = 'wh_cloud_assy_catalog_v1';
+const LEGACY_KEY_CLOUD_DETAIL_CACHE = 'wh_cloud_assy_details_v1';
+
+const MAX_DETAIL_CACHE_RECORDS = 1000;
+
+export const CLOUD_MASTER_TTL_MS = 3 * 60 * 1000; // 3 minutes F5-resistant cooldown
+export const CLOUD_LAZY_SECTION_TTL_MS = 5 * 60 * 1000; // 5 minutes for History & Recycle Bin
 
 let detailCacheQueue: Promise<unknown> = Promise.resolve();
 
@@ -469,15 +483,46 @@ function enqueueDetailCacheOp<T>(op: () => Promise<T>): Promise<T> {
 export interface CloudCatalogCachePayload {
   revision: string;
   entries: AssyCatalogEntry[];
+  fetchedAt?: number;
+}
+
+export interface CloudMasterCachePayload {
+  fetchedAt: number;
+  stdDb: StdDatabase;
+  autoCutList: AutoCutItem[];
+  feederList: FeederItem[];
+  pendingMasterSync?: boolean;
+  updatedByName?: string;
+  catalogRevision?: string;
+  catalogReady?: boolean;
+  catalogShardCount?: number;
+}
+
+export interface CloudHistoryCachePayload {
+  fetchedAt: number;
+  refreshHistory: RefreshHistoryEntry[];
+  masterChangeHistory: MasterChangeHistoryEntry[];
+}
+
+export interface CloudRecycleCachePayload {
+  fetchedAt: number;
+  items: RecycleBinItem[];
+  cloudAvailable: boolean;
 }
 
 export async function loadCloudCatalogCache(): Promise<CloudCatalogCachePayload | null> {
-  const cached = await idbGet<CloudCatalogCachePayload>(KEY_CLOUD_CATALOG);
+  const cached =
+    (await idbGet<CloudCatalogCachePayload>(KEY_CLOUD_CATALOG)) ??
+    (await idbGet<CloudCatalogCachePayload>(LEGACY_KEY_CLOUD_CATALOG));
   if (cached && typeof cached.revision === 'string' && Array.isArray(cached.entries)) {
     const validEntries = cached.entries.filter(
       (e): e is AssyCatalogEntry => Boolean(e && typeof e === 'object' && typeof e.id === 'string')
     );
-    return { revision: cached.revision, entries: validEntries };
+    return {
+      revision: cached.revision,
+      entries: validEntries,
+      fetchedAt: typeof cached.fetchedAt === 'number' ? cached.fetchedAt : 0,
+    };
   }
   return null;
 }
@@ -486,11 +531,83 @@ export async function saveCloudCatalogCache(
   revision: string,
   entries: AssyCatalogEntry[]
 ): Promise<void> {
-  await idbSet(KEY_CLOUD_CATALOG, { revision, entries });
+  await idbSet(KEY_CLOUD_CATALOG, { revision, entries, fetchedAt: Date.now() });
+}
+
+export async function loadCloudMasterCache(): Promise<CloudMasterCachePayload | null> {
+  const cached = await idbGet<CloudMasterCachePayload>(KEY_CLOUD_MASTER_CACHE);
+  if (
+    cached &&
+    typeof cached.fetchedAt === 'number' &&
+    cached.stdDb &&
+    Array.isArray(cached.stdDb.params) &&
+    Array.isArray(cached.autoCutList) &&
+    Array.isArray(cached.feederList)
+  ) {
+    return {
+      ...cached,
+      stdDb: normalizeStdDb(cached.stdDb),
+    };
+  }
+  return null;
+}
+
+export async function saveCloudMasterCache(
+  payload: Omit<CloudMasterCachePayload, 'fetchedAt'>,
+  fetchedAt = Date.now()
+): Promise<void> {
+  await idbSet(KEY_CLOUD_MASTER_CACHE, { ...payload, fetchedAt });
+}
+
+export async function loadCloudHistoryCache(): Promise<CloudHistoryCachePayload | null> {
+  const cached = await idbGet<CloudHistoryCachePayload>(KEY_CLOUD_HISTORY_CACHE);
+  if (
+    cached &&
+    typeof cached.fetchedAt === 'number' &&
+    Array.isArray(cached.refreshHistory) &&
+    Array.isArray(cached.masterChangeHistory)
+  ) {
+    return cached;
+  }
+  return null;
+}
+
+export async function saveCloudHistoryCache(
+  refreshHistory: RefreshHistoryEntry[],
+  masterChangeHistory: MasterChangeHistoryEntry[],
+  fetchedAt = Date.now()
+): Promise<void> {
+  await idbSet(KEY_CLOUD_HISTORY_CACHE, {
+    fetchedAt,
+    refreshHistory,
+    masterChangeHistory,
+  });
+}
+
+export async function loadCloudRecycleCache(): Promise<CloudRecycleCachePayload | null> {
+  const cached = await idbGet<CloudRecycleCachePayload>(KEY_CLOUD_RECYCLE_CACHE);
+  if (cached && typeof cached.fetchedAt === 'number' && Array.isArray(cached.items)) {
+    return {
+      fetchedAt: cached.fetchedAt,
+      items: cached.items,
+      cloudAvailable: cached.cloudAvailable !== false,
+    };
+  }
+  return null;
+}
+
+export async function saveCloudRecycleCache(
+  items: RecycleBinItem[],
+  cloudAvailable = true,
+  fetchedAt = Date.now()
+): Promise<void> {
+  await idbSet(KEY_CLOUD_RECYCLE_CACHE, { fetchedAt, items, cloudAvailable });
 }
 
 export async function loadCloudDetailCacheMap(): Promise<Record<string, AssyRecord>> {
-  const cached = await idbGet<Record<string, AssyRecord>>(KEY_CLOUD_DETAIL_CACHE);
+  const cached =
+    (await idbGet<Record<string, AssyRecord>>(KEY_CLOUD_DETAIL_CACHE)) ??
+    (await idbGet<Record<string, AssyRecord>>(LEGACY_KEY_CLOUD_DETAIL_CACHE));
   if (!cached || typeof cached !== 'object' || Array.isArray(cached)) {
     return {};
   }
@@ -512,14 +629,42 @@ export async function loadCloudDetailCacheMap(): Promise<Record<string, AssyReco
   return clean;
 }
 
-export function putCloudDetailCacheRecords(records: AssyRecord[]): Promise<void> {
+export async function loadCloudDetailVersionMap(): Promise<Record<string, string>> {
+  const cached = await idbGet<Record<string, string>>(KEY_CLOUD_DETAIL_VERSIONS);
+  if (!cached || typeof cached !== 'object' || Array.isArray(cached)) {
+    return {};
+  }
+  const clean: Record<string, string> = {};
+  for (const [k, v] of Object.entries(cached)) {
+    if (
+      k !== '__proto__' &&
+      k !== 'constructor' &&
+      k !== 'prototype' &&
+      typeof v === 'string' &&
+      v
+    ) {
+      clean[k] = v;
+    }
+  }
+  return clean;
+}
+
+export function putCloudDetailCacheRecords(
+  records: AssyRecord[],
+  versionTagsById?: Record<string, string>
+): Promise<void> {
   if (records.length === 0) return Promise.resolve();
   return enqueueDetailCacheOp(async () => {
-    const map = await loadCloudDetailCacheMap();
+    const [map, verMap] = await Promise.all([
+      loadCloudDetailCacheMap(),
+      loadCloudDetailVersionMap(),
+    ]);
     let changed = false;
     records.forEach((rec) => {
       if (rec && !rec._isCatalogStub && typeof rec.id === 'string' && rec.id) {
         map[rec.id] = rec;
+        const tag = versionTagsById?.[rec.id] || rec.updatedAt || '';
+        if (tag) verMap[rec.id] = tag;
         changed = true;
       }
     });
@@ -531,38 +676,118 @@ export function putCloudDetailCacheRecords(records: AssyRecord[]): Promise<void>
         (map[b]?.updatedAt || '').localeCompare(map[a]?.updatedAt || '')
       );
       const trimmed: Record<string, AssyRecord> = {};
+      const trimmedVer: Record<string, string> = {};
       for (let i = 0; i < MAX_DETAIL_CACHE_RECORDS; i += 1) {
         const k = sorted[i];
         trimmed[k] = map[k];
+        if (verMap[k]) trimmedVer[k] = verMap[k];
       }
-      await idbSet(KEY_CLOUD_DETAIL_CACHE, trimmed);
+      await Promise.all([
+        idbSet(KEY_CLOUD_DETAIL_CACHE, trimmed),
+        idbSet(KEY_CLOUD_DETAIL_VERSIONS, trimmedVer),
+      ]);
       return;
     }
 
-    await idbSet(KEY_CLOUD_DETAIL_CACHE, map);
+    await Promise.all([
+      idbSet(KEY_CLOUD_DETAIL_CACHE, map),
+      idbSet(KEY_CLOUD_DETAIL_VERSIONS, verMap),
+    ]);
   });
 }
 
 export function deleteCloudDetailCacheIds(ids: string[]): Promise<void> {
   if (ids.length === 0) return Promise.resolve();
   return enqueueDetailCacheOp(async () => {
-    const map = await loadCloudDetailCacheMap();
+    const [map, verMap] = await Promise.all([
+      loadCloudDetailCacheMap(),
+      loadCloudDetailVersionMap(),
+    ]);
     let changed = false;
     ids.forEach((id) => {
       if (id in map) {
         delete map[id];
         changed = true;
       }
+      if (id in verMap) {
+        delete verMap[id];
+        changed = true;
+      }
     });
     if (changed) {
-      await idbSet(KEY_CLOUD_DETAIL_CACHE, map);
+      await Promise.all([
+        idbSet(KEY_CLOUD_DETAIL_CACHE, map),
+        idbSet(KEY_CLOUD_DETAIL_VERSIONS, verMap),
+      ]);
     }
   });
 }
 
 export function clearCloudDetailCache(): Promise<void> {
   return enqueueDetailCacheOp(async () => {
-    await idbDelete(KEY_CLOUD_DETAIL_CACHE);
+    await Promise.all([
+      idbDelete(KEY_CLOUD_DETAIL_CACHE),
+      idbDelete(KEY_CLOUD_DETAIL_VERSIONS),
+    ]);
   });
 }
+
+// Cross-tab BroadcastChannel sync so multiple open tabs share fresh cloud data with 0 extra reads
+export type CrossTabSyncMessage =
+  | { type: 'master_updated'; fetchedAt: number }
+  | { type: 'catalog_updated'; revision: string; shardCount: number }
+  | { type: 'history_updated'; fetchedAt: number }
+  | { type: 'recycle_updated'; fetchedAt: number };
+
+const BROADCAST_CHANNEL_NAME = `wh_umh_cloud_sync_v1_${CLOUD_CACHE_SCOPE}`;
+let sharedBroadcastChannel: BroadcastChannel | null = null;
+
+function getBroadcastChannel(): BroadcastChannel | null {
+  if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') {
+    return null;
+  }
+  if (!sharedBroadcastChannel) {
+    try {
+      sharedBroadcastChannel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+    } catch {
+      return null;
+    }
+  }
+  return sharedBroadcastChannel;
+}
+
+export function broadcastCloudSyncEvent(msg: CrossTabSyncMessage): void {
+  try {
+    getBroadcastChannel()?.postMessage(msg);
+  } catch {
+    // Ignore channel errors
+  }
+}
+
+export function subscribeCrossTabCloudSync(
+  handler: (msg: CrossTabSyncMessage) => void
+): () => void {
+  if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') {
+    return () => undefined;
+  }
+  let ch: BroadcastChannel | null = null;
+  try {
+    ch = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+    ch.onmessage = (ev: MessageEvent<CrossTabSyncMessage>) => {
+      if (ev?.data && typeof ev.data.type === 'string') {
+        handler(ev.data);
+      }
+    };
+  } catch {
+    return () => undefined;
+  }
+  return () => {
+    try {
+      ch?.close();
+    } catch {
+      // ignore
+    }
+  };
+}
+
 

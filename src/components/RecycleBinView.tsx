@@ -18,7 +18,7 @@ import {
   FIREBASE_PROJECT_ID,
   FIRESTORE_CONSOLE_RULES_URL,
   FIRESTORE_DATABASE_ID,
-} from '../firebase';
+} from '../lib/firebase';
 import { RecycleBinItem, RecycleBinItemType } from '../types/umh';
 
 interface RecycleBinViewProps {

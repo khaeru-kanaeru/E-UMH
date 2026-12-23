@@ -732,11 +732,13 @@ interface PpcsColMap {
   hd: number;
   sd: number;
   termR: number;
+  noteR: number;
   markerR: number;
   dcR: number;
   accR1: number;
   accR2: number;
   termF: number;
+  noteF: number;
   markerF: number;
   dcF: number;
   accF1: number;
@@ -888,6 +890,7 @@ type PpcsFieldKind =
   | 'sd'
   | 'tube'
   | 'term'
+  | 'note'
   | 'marker'
   | 'dc'
   | 'acc';
@@ -899,9 +902,9 @@ interface ClassifiedPpcsCol {
 }
 
 const CONCAT_FIELD_SIDE_RE =
-  /^(TERMINAL|TERM|TRM|TM|MARKER|MARK|MRK|MKR|DC|TUBE|TUB|ACC|ACCS|SEAL|SLEEVE|SLV)([RFAB])([12])?$/;
+  /^(TERMINAL|TERM|TRM|TM|MARKER|MARK|MRK|MKR|DC|TUBE|TUB|ACC|ACCS|SEAL|SLEEVE|SLV|NOTE|NOTES|REMARK|REMARKS)([RFAB])([12])?$/;
 const PREFIX_SIDE_FIELD_RE =
-  /^([RF])(TERMINAL|TERM|TRM|MARKER|MARK|MRK|MKR|DC|TUBE|TUB|ACC|ACCS|SEAL|SLEEVE|SLV)([12])?$/;
+  /^([RF])(TERMINAL|TERM|TRM|MARKER|MARK|MRK|MKR|DC|TUBE|TUB|ACC|ACCS|SEAL|SLEEVE|SLV|NOTE|NOTES|REMARK|REMARKS)([12])?$/;
 
 function detectSideFromTokens(tokens: string[]): 'R' | 'F' | null {
   let hasR = false;
@@ -1162,9 +1165,12 @@ function classifyPpcsColumn(leafRaw: string, topRaw: string, fullRaw: string): C
   // Check leaf first so explicit leaf labels win over generic group titles (e.g. group "TERMINAL & ACC", leaf "ACC-F1")
   const checkField = (words: string[]): PpcsFieldKind | null => {
     if (words.length === 0) return null;
-    // Skip REMARK / NOTES so they never confuse MARKER
-    if (words.some((w) => w === 'REMARK' || w === 'REMARKS' || w === 'NOTE' || w === 'NOTES')) {
-      return null;
+    // Detect NOTE / REMARK columns before MARKER so REMARK never confuses MARKER
+    if (
+      hasTokenMatching(words, /^(NOTE|NOTES|REMARK|REMARKS)([RFAB])?([12])?$/) ||
+      hasTokenMatching(words, /^[RF](NOTE|NOTES|REMARK|REMARKS)([12])?$/)
+    ) {
+      return 'note';
     }
     if (
       hasTokenMatching(
@@ -1415,11 +1421,13 @@ function detectPpcsHeader(grid: unknown[][]): DetectedPpcsHeader | null {
       hd: -1,
       sd: -1,
       termR: -1,
+      noteR: -1,
       markerR: -1,
       dcR: -1,
       accR1: -1,
       accR2: -1,
       termF: -1,
+      noteF: -1,
       markerF: -1,
       dcF: -1,
       accF1: -1,
@@ -1427,6 +1435,7 @@ function detectPpcsHeader(grid: unknown[][]): DetectedPpcsHeader | null {
     };
 
     const genericTerms: number[] = [];
+    const genericNotes: number[] = [];
     const genericMarkers: number[] = [];
     const genericDcs: number[] = [];
     const genericTubes: number[] = [];
@@ -1512,6 +1521,15 @@ function detectPpcsHeader(grid: unknown[][]): DetectedPpcsHeader | null {
             genericTerms.push(c);
           }
           break;
+        case 'note':
+          if (cls.side === 'R') {
+            if (colMap.noteR < 0) colMap.noteR = c;
+          } else if (cls.side === 'F') {
+            if (colMap.noteF < 0) colMap.noteF = c;
+          } else {
+            genericNotes.push(c);
+          }
+          break;
         case 'marker':
           if (cls.side === 'R') {
             if (colMap.markerR < 0) colMap.markerR = c;
@@ -1578,6 +1596,23 @@ function detectPpcsHeader(grid: unknown[][]): DetectedPpcsHeader | null {
     if (colMap.markerF < 0 && genericMarkers.length > 0) colMap.markerF = genericMarkers.shift()!;
     if (colMap.dcR < 0 && genericDcs.length > 0) colMap.dcR = genericDcs.shift()!;
     if (colMap.dcF < 0 && genericDcs.length > 0) colMap.dcF = genericDcs.shift()!;
+
+    for (const noteCol of genericNotes) {
+      let goesToF = false;
+      if (colMap.termR >= 0 && colMap.termF >= 0) {
+        goesToF = Math.abs(noteCol - colMap.termF) < Math.abs(noteCol - colMap.termR);
+      } else if (colMap.termF >= 0 && noteCol > colMap.termF) {
+        goesToF = true;
+      }
+
+      if (goesToF) {
+        if (colMap.noteF < 0) colMap.noteF = noteCol;
+        else if (colMap.noteR < 0) colMap.noteR = noteCol;
+      } else {
+        if (colMap.noteR < 0) colMap.noteR = noteCol;
+        else if (colMap.noteF < 0) colMap.noteF = noteCol;
+      }
+    }
 
     for (const acCol of genericAccs) {
       let goesToF = false;
@@ -1663,10 +1698,12 @@ function enrichPpcsRowByMap(
   const hd = get(colMap.hd);
   const sd = get(colMap.sd);
   const termR = normalizePartNumber(get(colMap.termR));
+  const noteR = get(colMap.noteR);
   const markerR = get(colMap.markerR);
   const dcR = get(colMap.dcR);
   const [accR1, accR2] = splitCombinedAccPair(get(colMap.accR1), get(colMap.accR2), colMap.accR2 >= 0);
   const termF = normalizePartNumber(get(colMap.termF));
+  const noteF = get(colMap.noteF);
   const markerF = get(colMap.markerF);
   const [accF1, accF2] = splitCombinedAccPair(get(colMap.accF1), get(colMap.accF2), colMap.accF2 >= 0);
   const dcF = get(colMap.dcF);
@@ -1775,11 +1812,13 @@ function enrichPpcsRowByMap(
     hd,
     sd,
     termR,
+    ...(noteR ? { noteR } : {}),
     markerR,
     dcR,
     accR1,
     accR2,
     termF,
+    ...(noteF ? { noteF } : {}),
     markerF,
     accF1,
     accF2,
@@ -1829,11 +1868,13 @@ export function parsePpcsFromGrid(
         hd: 13,
         sd: 14,
         termR: 15,
+        noteR: -1,
         markerR: 16,
         dcR: 17,
         accR1: 18,
         accR2: 19,
         termF: 20,
+        noteF: -1,
         markerF: 21,
         accF1: 22,
         accF2: 23,

@@ -71,11 +71,13 @@ export interface PpcsWireItem {
   hd: string;
   sd: string;
   termR: string;
+  noteR?: string;
   markerR: string;
   dcR: string;
   accR1: string;
   accR2: string;
   termF: string;
+  noteF?: string;
   markerF: string;
   accF1: string;
   accF2: string;

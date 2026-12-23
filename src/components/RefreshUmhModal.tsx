@@ -48,6 +48,7 @@ interface RefreshUmhModalProps {
   lockedPicName?: string;
   initialApplyDefaultLot?: boolean;
   initialSelectAll?: boolean;
+  onEnsureFullRecords?: (records: AssyRecord[]) => Promise<AssyRecord[]>;
   onCompleteRefresh: (
     updatedMap: Map<string, AssyRecord>,
     historyEntry: RefreshHistoryEntry
@@ -65,6 +66,7 @@ export function RefreshUmhModal({
   lockedPicName,
   initialApplyDefaultLot = false,
   initialSelectAll = false,
+  onEnsureFullRecords,
   onCompleteRefresh,
   onPrintPdf,
   onCancelAll,
@@ -142,14 +144,21 @@ export function RefreshUmhModal({
     setPicError(false);
     saveLastPicName(trimmedPic);
 
-    const targets = selectedRecords;
-    if (targets.length === 0) return;
+    const rawTargets = selectedRecords;
+    if (rawTargets.length === 0) return;
 
     cancelRef.current = false;
     setProgressCurrent(0);
-    setProgressTotal(targets.length);
-    setCurrentAssyNo(targets[0].params.assyNo);
+    setProgressTotal(rawTargets.length);
+    setCurrentAssyNo(rawTargets[0].params.assyNo);
     setStage('progress');
+
+    // Lazy-hydrate ONLY the selected Assys (uses IndexedDB detail cache first, 0 reads for cached Assys)
+    const targets =
+      onEnsureFullRecords && rawTargets.some((r) => r._isCatalogStub)
+        ? await onEnsureFullRecords(rawTargets)
+        : rawTargets;
+    if (cancelRef.current) return;
 
     const updatedMap = new Map<string, AssyRecord>();
     const diffs: AssyRefreshDiff[] = [];

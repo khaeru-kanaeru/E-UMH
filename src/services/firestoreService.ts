@@ -29,7 +29,14 @@ import { upgradeLegacyCotMatrix, upgradeDifficultyMatrix } from '../data/cotMast
 import { upgradeVoMatrix } from '../data/voMaster';
 import { PROCESS_META, upgradeAssemblyStdParams } from '../data/defaultStdDb';
 import { calculateUmh, getAllowSecForMode } from '../engine/umhCalculator';
-import { OperationType, db, getLegacyDefaultDb, handleFirestoreError } from '../firebase';
+import {
+  FIREBASE_PROJECT_ID,
+  FIRESTORE_DATABASE_ID,
+  OperationType,
+  db,
+  getLegacyDefaultDb,
+  handleFirestoreError,
+} from '../lib/firebase';
 import {
   AssyCatalogEntry,
   AssyRecord,
@@ -143,9 +150,34 @@ const MAX_BATCH_OPS = 150;
 const MAX_BATCH_BYTES = 3_500_000; // Safe ceiling well below Firestore's 10 MiB WriteBatch request limit
 const FETCH_BY_IDS_CONCURRENCY = 4;
 const FULL_SCAN_PAGE_SIZE = 100;
+const WORKSPACE_INIT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours per browser per project/user
 const sessionInitializedUserUids = new Set<string>();
+const inFlightMasterFetch = new Map<string, Promise<CloudMasterConfig | null>>();
+let inFlightCatalogFetch: Promise<AssyCatalogEntry[]> | null = null;
+let inFlightHistoryFetch: Promise<{
+  refreshHistory: RefreshHistoryEntry[];
+  masterChangeHistory: MasterChangeHistoryEntry[];
+}> | null = null;
+let inFlightRecycleFetch: Promise<{
+  items: RecycleBinItem[];
+  cloudAvailable: boolean;
+}> | null = null;
 
-const MAX_DOC_BYTES = 860_000; // Safe ceiling below Firestore's 1 MiB document limit
+function isNotFoundFirestoreError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  return (
+    code === 'not-found' ||
+    msg.includes('no document to update') ||
+    msg.includes('not-found') ||
+    msg.includes('not_found')
+  );
+}
+
+export const MAX_DOC_BYTES = 860_000; // Safe ceiling below Firestore's 1 MiB document limit
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -178,7 +210,7 @@ function isRetryableFirestoreError(err: unknown): boolean {
   );
 }
 
-async function withFirestoreRetry<T>(
+export async function withFirestoreRetry<T>(
   operation: () => Promise<T>,
   maxAttempts = 4
 ): Promise<T> {
@@ -220,12 +252,12 @@ async function runWithConcurrencyLimit<T, R>(
   return results;
 }
 
-interface SizedBatchOp {
+export interface SizedBatchOp {
   bytes: number;
   apply: (batch: ReturnType<typeof writeBatch>) => void;
 }
 
-async function commitOpsInSafeBatches(ops: SizedBatchOp[]): Promise<void> {
+export async function commitOpsInSafeBatches(ops: SizedBatchOp[]): Promise<void> {
   if (ops.length === 0) return;
   let idx = 0;
   let batchCount = 0;
@@ -322,7 +354,7 @@ function compactMasterChangesForCloud(
   return out;
 }
 
-function sanitizeIdPart(raw: string): string {
+export function sanitizeIdPart(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_');
   return cleaned || `item_${Date.now()}`;
 }
@@ -346,7 +378,7 @@ function matrixToMap(matrix: number[][]): Record<string, number[]> {
   return out;
 }
 
-function mapToMatrix(
+export function mapToMatrix(
   mapVal: Record<string, number[]> | undefined,
   fallback: number[][]
 ): number[][] {
@@ -360,7 +392,7 @@ function mapToMatrix(
   );
 }
 
-function cleanForFirestore<T>(val: T): T {
+export function cleanForFirestore<T>(val: T): T {
   if (val === null || typeof val === 'string' || typeof val === 'boolean') {
     return val;
   }
@@ -384,7 +416,7 @@ function cleanForFirestore<T>(val: T): T {
   return val;
 }
 
-function estimateUtf8Bytes(obj: unknown): number {
+export function estimateUtf8Bytes(obj: unknown): number {
   try {
     return new TextEncoder().encode(JSON.stringify(obj)).length;
   } catch {
@@ -402,7 +434,7 @@ function tsToIso(val: unknown): string {
   return new Date().toISOString();
 }
 
-function hydrateAssyRecordFromDoc(
+export function hydrateAssyRecordFromDoc(
   docId: string,
   d: Record<string, unknown>,
   recalcContext?: {
@@ -497,7 +529,7 @@ function compactAssyRecordPayload(record: AssyRecord): Record<string, unknown> {
   return payload;
 }
 
-function buildAssyPayloadFields(
+export function buildAssyPayloadFields(
   actor: CloudActor,
   record: AssyRecord,
   docId: string,
@@ -742,26 +774,33 @@ export async function initializeCloudWorkspace(
     recycleBin: RecycleBinItem[];
     lastPicName: string;
     pendingMasterSync: boolean;
-  }
-): Promise<{ recycleBinCloudAvailable: boolean }> {
+  },
+  options?: { skipIfCached?: boolean }
+): Promise<{ recycleBinCloudAvailable: boolean; masterConfig?: CloudMasterConfig | null }> {
   const actor = toCloudActor(user);
   const uid = actor.uid;
   const userPath = `users/${uid}`;
   const sharedMasterPath = `masterConfigs/${SHARED_MASTER_DOC_ID}`;
   let recycleBinCloudAvailable = true;
 
-  // 1. Ensure user profile exists once per browser tab session (avoids redundant read+write on F5 reloads)
-  const sessionTabKey = `wh_cloud_user_init_${uid}`;
-  const alreadyInitializedInTab = (() => {
+  // 1. Check 24-hour persistent localStorage stamp so repeated F5 reloads / new tabs incur 0 init reads!
+  const initCacheKey = `wh_ws_init_v2_${FIREBASE_PROJECT_ID}_${FIRESTORE_DATABASE_ID}_${uid}`;
+  const alreadyInitializedInBrowser = (() => {
     if (sessionInitializedUserUids.has(uid)) return true;
     try {
-      return window.sessionStorage?.getItem(sessionTabKey) === '1';
+      const ts = Number(window.localStorage?.getItem(initCacheKey) || '0');
+      return ts > 0 && Date.now() - ts < WORKSPACE_INIT_TTL_MS;
     } catch {
       return false;
     }
   })();
 
-  if (!alreadyInitializedInTab) {
+  if (alreadyInitializedInBrowser && options?.skipIfCached !== false) {
+    sessionInitializedUserUids.add(uid);
+    return { recycleBinCloudAvailable: true };
+  }
+
+  if (!alreadyInitializedInBrowser) {
     try {
       const userRef = doc(db, 'users', uid);
       const userSnap = await getDoc(userRef);
@@ -797,28 +836,25 @@ export async function initializeCloudWorkspace(
           });
         }
       }
-      sessionInitializedUserUids.add(uid);
-      try {
-        window.sessionStorage?.setItem(sessionTabKey, '1');
-      } catch {
-        // Ignore sessionStorage unavailability
-      }
     } catch (error) {
       handleFirestoreError(error, OperationType.GET, userPath);
     }
-  } else {
-    sessionInitializedUserUids.add(uid);
   }
 
   // 2. Ensure shared master config (`masterConfigs/shared`) exists.
-  //    If it ALREADY exists, skip all legacy seeding/migration probes to save Firestore reads.
+  //    Return the parsed doc so the caller reuses it immediately without a duplicate getDoc!
   let masterAlreadyInitialized = false;
+  let loadedMasterConfig: CloudMasterConfig | null = null;
   try {
     const sharedMasterRef = doc(db, 'masterConfigs', SHARED_MASTER_DOC_ID);
     const sharedMasterSnap = await getDoc(sharedMasterRef);
 
     if (sharedMasterSnap.exists()) {
       masterAlreadyInitialized = true;
+      loadedMasterConfig = parseMasterConfigDoc(
+        sharedMasterSnap.data() as Record<string, unknown>,
+        localState.stdDb
+      );
     } else {
       let legacyData: Record<string, unknown> | null = null;
       try {
@@ -906,7 +942,13 @@ export async function initializeCloudWorkspace(
   }
 
   if (masterAlreadyInitialized) {
-    return { recycleBinCloudAvailable };
+    sessionInitializedUserUids.add(uid);
+    try {
+      window.localStorage?.setItem(initCacheKey, String(Date.now()));
+    } catch {
+      // ignore
+    }
+    return { recycleBinCloudAvailable, masterConfig: loadedMasterConfig };
   }
 
   // 3. Only on first-time workspace creation: probe shared `/recycleBin` availability
@@ -1017,7 +1059,13 @@ export async function initializeCloudWorkspace(
     // Ignore if legacy (default) history cannot be read
   }
 
-  return { recycleBinCloudAvailable };
+  sessionInitializedUserUids.add(uid);
+  try {
+    window.localStorage?.setItem(initCacheKey, String(Date.now()));
+  } catch {
+    // ignore
+  }
+  return { recycleBinCloudAvailable, masterConfig: loadedMasterConfig };
 }
 
 export function subscribeUserProfile(
@@ -1074,6 +1122,73 @@ export async function updateUserPreferencesInCloud(
   }
 }
 
+export function parseMasterConfigDoc(
+  d: Record<string, unknown>,
+  fallbackStd: StdDatabase
+): CloudMasterConfig {
+  return {
+    stdDb: {
+      params: Array.isArray(d.params)
+        ? upgradeAssemblyStdParams(d.params)
+        : structuredClone(fallbackStd.params),
+      acMatrix: mapToMatrix(d.acMatrixMap as Record<string, number[]> | undefined, fallbackStd.acMatrix),
+      saMatrix: mapToMatrix(d.saMatrixMap as Record<string, number[]> | undefined, fallbackStd.saMatrix),
+      mcMatrix: mapToMatrix(d.mcMatrixMap as Record<string, number[]> | undefined, fallbackStd.mcMatrix),
+      cotMatrix: upgradeLegacyCotMatrix(
+        mapToMatrix(d.cotMatrixMap as Record<string, number[]> | undefined, fallbackStd.cotMatrix)
+      ),
+      voMatrix: upgradeVoMatrix(
+        mapToMatrix(d.voMatrixMap as Record<string, number[]> | undefined, fallbackStd.voMatrix)
+      ),
+      difficultyMatrix: upgradeDifficultyMatrix(
+        mapToMatrix(
+          d.difficultyMatrixMap as Record<string, number[]> | undefined,
+          fallbackStd.difficultyMatrix
+        )
+      ),
+    },
+    autoCutList: Array.isArray(d.autoCutList) ? (d.autoCutList as AutoCutItem[]) : [],
+    feederList: Array.isArray(d.feederList) ? (d.feederList as FeederItem[]) : [],
+    pendingMasterSync:
+      typeof d.pendingMasterSync === 'boolean' ? d.pendingMasterSync : undefined,
+    updatedByName: typeof d.updatedByName === 'string' ? d.updatedByName : undefined,
+    catalogRevision: typeof d.catalogRevision === 'string' ? d.catalogRevision : undefined,
+    catalogReady: typeof d.catalogReady === 'boolean' ? d.catalogReady : undefined,
+    catalogShardCount:
+      typeof d.catalogShardCount === 'number' ? d.catalogShardCount : undefined,
+  };
+}
+
+/**
+ * Quota-optimal one-time fetch of `masterConfigs/shared` with in-flight deduplication.
+ * Replaces always-on `onSnapshot` so 50 concurrent users don't get broadcast storms on every Assy save.
+ */
+export function fetchMasterConfigOnce(
+  fallbackStd: StdDatabase
+): Promise<CloudMasterConfig | null> {
+  const key = SHARED_MASTER_DOC_ID;
+  const existing = inFlightMasterFetch.get(key);
+  if (existing) return existing;
+
+  const path = `masterConfigs/${SHARED_MASTER_DOC_ID}`;
+  const req = (async () => {
+    try {
+      const snap = await withFirestoreRetry(() =>
+        getDoc(doc(db, 'masterConfigs', SHARED_MASTER_DOC_ID))
+      );
+      if (!snap.exists()) return null;
+      return parseMasterConfigDoc(snap.data() as Record<string, unknown>, fallbackStd);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, path);
+    }
+  })().finally(() => {
+    inFlightMasterFetch.delete(key);
+  });
+
+  inFlightMasterFetch.set(key, req);
+  return req;
+}
+
 export function subscribeMasterConfig(
   fallbackStd: StdDatabase,
   onData: (cfg: CloudMasterConfig | null) => void,
@@ -1087,31 +1202,7 @@ export function subscribeMasterConfig(
         onData(null);
         return;
       }
-      const d = snap.data();
-      onData({
-        stdDb: {
-          params: Array.isArray(d.params)
-            ? upgradeAssemblyStdParams(d.params)
-            : structuredClone(fallbackStd.params),
-          acMatrix: mapToMatrix(d.acMatrixMap, fallbackStd.acMatrix),
-          saMatrix: mapToMatrix(d.saMatrixMap, fallbackStd.saMatrix),
-          mcMatrix: mapToMatrix(d.mcMatrixMap, fallbackStd.mcMatrix),
-          cotMatrix: upgradeLegacyCotMatrix(mapToMatrix(d.cotMatrixMap, fallbackStd.cotMatrix)),
-          voMatrix: upgradeVoMatrix(mapToMatrix(d.voMatrixMap, fallbackStd.voMatrix)),
-          difficultyMatrix: upgradeDifficultyMatrix(
-            mapToMatrix(d.difficultyMatrixMap, fallbackStd.difficultyMatrix)
-          ),
-        },
-        autoCutList: Array.isArray(d.autoCutList) ? d.autoCutList : [],
-        feederList: Array.isArray(d.feederList) ? d.feederList : [],
-        pendingMasterSync:
-          typeof d.pendingMasterSync === 'boolean' ? d.pendingMasterSync : undefined,
-        updatedByName: typeof d.updatedByName === 'string' ? d.updatedByName : undefined,
-        catalogRevision: typeof d.catalogRevision === 'string' ? d.catalogRevision : undefined,
-        catalogReady: typeof d.catalogReady === 'boolean' ? d.catalogReady : undefined,
-        catalogShardCount:
-          typeof d.catalogShardCount === 'number' ? d.catalogShardCount : undefined,
-      });
+      onData(parseMasterConfigDoc(snap.data() as Record<string, unknown>, fallbackStd));
     },
     (error) => {
       try {
@@ -1158,23 +1249,25 @@ export function saveMasterConfigToCloud(
           `Ukuran Master Config (${Math.round(approxBytes / 1024)} KB) melebihi batas aman dokumen Firestore.`
         );
       }
+      // Direct updateDoc saves reading the entire 200KB+ masterConfigs/shared document on every save;
+      // falls back to setDoc only if the document doesn't exist yet.
       await withFirestoreRetry(async () => {
-        await runTransaction(db, async (tx) => {
-          const snap = await tx.get(ref);
-          if (snap.exists()) {
-            tx.update(ref, {
-              ...bodyFull,
-              processDiscs: deleteField(),
-              settingWireMatrixMap: deleteField(),
-            });
-          } else {
-            tx.set(ref, {
-              ownerId: actor.uid,
-              ...bodyFull,
-              createdAt: serverTimestamp(),
-            });
+        try {
+          await updateDoc(ref, {
+            ...bodyFull,
+            processDiscs: deleteField(),
+            settingWireMatrixMap: deleteField(),
+          });
+        } catch (updateErr) {
+          if (!isNotFoundFirestoreError(updateErr)) {
+            throw updateErr;
           }
-        });
+          await setDoc(ref, {
+            ownerId: actor.uid,
+            ...bodyFull,
+            createdAt: serverTimestamp(),
+          });
+        }
       });
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
@@ -1193,14 +1286,17 @@ export async function updateSharedPendingMasterSyncInCloud(
   const path = `masterConfigs/${SHARED_MASTER_DOC_ID}`;
   try {
     const ref = doc(db, 'masterConfigs', SHARED_MASTER_DOC_ID);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) return;
-    await updateDoc(ref, {
-      pendingMasterSync,
-      updatedByUid: actor.uid,
-      updatedByName: (actor.name || 'User').slice(0, 120),
-      updatedAt: serverTimestamp(),
-    });
+    try {
+      await updateDoc(ref, {
+        pendingMasterSync,
+        updatedByUid: actor.uid,
+        updatedByName: (actor.name || 'User').slice(0, 120),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      if (isNotFoundFirestoreError(err)) return;
+      throw err;
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -1562,35 +1658,42 @@ function partitionCatalogEntriesIntoShards(entries: AssyCatalogEntry[]): AssyCat
   return shards;
 }
 
-export async function fetchAssyCatalogFromCloud(): Promise<AssyCatalogEntry[]> {
-  try {
-    const snap = await withFirestoreRetry(() => getDocs(collection(db, 'assyCatalog')));
-    const dedupedMap = new Map<string, AssyCatalogEntry>();
-    const shardDocs = [...snap.docs].sort((a, b) => {
-      const idxA = Number(a.data()?.shardIndex ?? 0);
-      const idxB = Number(b.data()?.shardIndex ?? 0);
-      return idxA - idxB;
-    });
-    shardDocs.forEach((docSnap) => {
-      const entries = docSnap.data()?.entries;
-      if (Array.isArray(entries)) {
-        entries.forEach((e) => {
-          if (e && typeof e === 'object' && e.id) {
-            const entry = e as AssyCatalogEntry;
-            const prev = dedupedMap.get(entry.id);
-            if (!prev || (entry.updatedAt || '') >= (prev.updatedAt || '')) {
-              dedupedMap.set(entry.id, entry);
+export function fetchAssyCatalogFromCloud(): Promise<AssyCatalogEntry[]> {
+  if (inFlightCatalogFetch) return inFlightCatalogFetch;
+  const req = (async () => {
+    try {
+      const snap = await withFirestoreRetry(() => getDocs(collection(db, 'assyCatalog')));
+      const dedupedMap = new Map<string, AssyCatalogEntry>();
+      const shardDocs = [...snap.docs].sort((a, b) => {
+        const idxA = Number(a.data()?.shardIndex ?? 0);
+        const idxB = Number(b.data()?.shardIndex ?? 0);
+        return idxA - idxB;
+      });
+      shardDocs.forEach((docSnap) => {
+        const entries = docSnap.data()?.entries;
+        if (Array.isArray(entries)) {
+          entries.forEach((e) => {
+            if (e && typeof e === 'object' && e.id) {
+              const entry = e as AssyCatalogEntry;
+              const prev = dedupedMap.get(entry.id);
+              if (!prev || (entry.updatedAt || '') >= (prev.updatedAt || '')) {
+                dedupedMap.set(entry.id, entry);
+              }
             }
-          }
-        });
-      }
-    });
-    const allEntries = Array.from(dedupedMap.values());
-    allEntries.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
-    return allEntries;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, 'assyCatalog');
-  }
+          });
+        }
+      });
+      const allEntries = Array.from(dedupedMap.values());
+      allEntries.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+      return allEntries;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, 'assyCatalog');
+    }
+  })().finally(() => {
+    inFlightCatalogFetch = null;
+  });
+  inFlightCatalogFetch = req;
+  return req;
 }
 
 export function syncAssyCatalogShardsInCloud(
@@ -1810,17 +1913,31 @@ export function mergeAssyCatalogDeltaInCloud(
         return txResult;
       }
 
-      // Multi-shard path (>600 Assys or >700 KB catalog): fetch live shards fresh, merge delta, write safe batches
-      const liveEntries = await fetchAssyCatalogFromCloud();
-      const mergedEntries = applyDeltaToMap(liveEntries);
-      const revision = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`.slice(0, 64);
-      const shards = partitionCatalogEntriesIntoShards(mergedEntries);
-      const totalShards = Math.min(1000, Math.max(1, shards.length));
-
+      // Multi-shard path (>600 Assys or >700 KB catalog): single getDocs read for both entries & shard IDs!
       const existingShardSnap = await withFirestoreRetry(() =>
         getDocs(collection(db, 'assyCatalog'))
       );
       const existingShardIds = new Set(existingShardSnap.docs.map((d) => d.id));
+      const dedupedLive = new Map<string, AssyCatalogEntry>();
+      existingShardSnap.docs.forEach((docSnap) => {
+        const entries = docSnap.data()?.entries;
+        if (Array.isArray(entries)) {
+          entries.forEach((e) => {
+            if (e && typeof e === 'object' && e.id) {
+              const entry = e as AssyCatalogEntry;
+              const prev = dedupedLive.get(entry.id);
+              if (!prev || (entry.updatedAt || '') >= (prev.updatedAt || '')) {
+                dedupedLive.set(entry.id, entry);
+              }
+            }
+          });
+        }
+      });
+      const liveEntries = Array.from(dedupedLive.values());
+      const mergedEntries = applyDeltaToMap(liveEntries);
+      const revision = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`.slice(0, 64);
+      const shards = partitionCatalogEntriesIntoShards(mergedEntries);
+      const totalShards = Math.min(1000, Math.max(1, shards.length));
 
       const ops: SizedBatchOp[] = [];
       for (let s = 0; s < totalShards; s += 1) {
@@ -2178,15 +2295,13 @@ export async function moveAssyRecordToRecycleBinInCloud(
 
   const path = `recycleBin/${binDocId}`;
   try {
-    const existingSnap = await getDoc(doc(db, 'assyRecords', assyDocId));
+    // batch.delete is idempotent in Firestore — skip pre-reading the 300KB+ Assy doc!
     const batch = writeBatch(db);
     batch.set(
       doc(db, 'recycleBin', binDocId),
       buildRecycleBinFirestoreDoc(actor.uid, { ...binItem, originalId: assyDocId }, binDocId)
     );
-    if (existingSnap.exists()) {
-      batch.delete(doc(db, 'assyRecords', assyDocId));
-    }
+    batch.delete(doc(db, 'assyRecords', assyDocId));
     await batch.commit();
     return binDocId;
   } catch (error) {
@@ -2220,10 +2335,7 @@ export async function permanentlyDeleteInPlaceAssyInCloud(originalId: string): P
   const assyDocId = toSharedDocId(originalId, 'assy');
   const path = `assyRecords/${assyDocId}`;
   try {
-    const existingSnap = await getDoc(doc(db, 'assyRecords', assyDocId));
-    if (existingSnap.exists()) {
-      await deleteDoc(doc(db, 'assyRecords', assyDocId));
-    }
+    await deleteDoc(doc(db, 'assyRecords', assyDocId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -2269,40 +2381,78 @@ function parseMasterHistoryDoc(
   };
 }
 
+function splitRefreshHistorySnap(snap: QuerySnapshot<DocumentData>): {
+  refreshHistory: RefreshHistoryEntry[];
+  masterChangeHistory: MasterChangeHistoryEntry[];
+} {
+  const refreshEntries: RefreshHistoryEntry[] = [];
+  const masterEntries: MasterChangeHistoryEntry[] = [];
+
+  snap.docs.forEach((docSnap) => {
+    const d = docSnap.data() as Record<string, unknown>;
+    if (isMasterLogDoc(d)) {
+      masterEntries.push(parseMasterHistoryDoc(docSnap.id, d));
+    } else {
+      refreshEntries.push({
+        id: String(d.id || docSnap.id),
+        refreshedAt: tsToIso(d.refreshedAt),
+        responsibleName: String(d.responsibleName || ''),
+        totalSelectedCount: Number(d.totalSelectedCount) || 0,
+        affectedAssyCount: Number(d.affectedAssyCount) || 0,
+        unaffectedAssyCount: Number(d.unaffectedAssyCount) || 0,
+        affectedDiffs: Array.isArray(d.affectedDiffs)
+          ? (d.affectedDiffs as RefreshHistoryEntry['affectedDiffs'])
+          : [],
+      });
+    }
+  });
+
+  refreshEntries.sort((a, b) => b.refreshedAt.localeCompare(a.refreshedAt));
+  masterEntries.sort((a, b) => b.changedAt.localeCompare(a.changedAt));
+  return { refreshHistory: refreshEntries, masterChangeHistory: masterEntries };
+}
+
+/**
+ * Lazy, one-time fetch of Refresh & Master Change History (deduplicated in-flight).
+ * Only called when user opens a History modal or triggers explicit Cloud Refresh.
+ */
+export function fetchRefreshHistoryOnce(maxDocs = 30): Promise<{
+  refreshHistory: RefreshHistoryEntry[];
+  masterChangeHistory: MasterChangeHistoryEntry[];
+}> {
+  if (inFlightHistoryFetch) return inFlightHistoryFetch;
+  const path = 'refreshHistory';
+  const req = (async () => {
+    try {
+      const q = query(
+        collection(db, 'refreshHistory'),
+        orderBy('refreshedAt', 'desc'),
+        limit(maxDocs)
+      );
+      const snap = await withFirestoreRetry(() => getDocs(q));
+      return splitRefreshHistorySnap(snap);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  })().finally(() => {
+    inFlightHistoryFetch = null;
+  });
+  inFlightHistoryFetch = req;
+  return req;
+}
+
 export function subscribeRefreshHistory(
   onData: (entries: RefreshHistoryEntry[]) => void,
   onError: (err: Error) => void,
   onMasterHistory?: (entries: MasterChangeHistoryEntry[]) => void
 ) {
   const path = 'refreshHistory';
-  const q = query(collection(db, 'refreshHistory'), orderBy('refreshedAt', 'desc'), limit(60));
+  const q = query(collection(db, 'refreshHistory'), orderBy('refreshedAt', 'desc'), limit(30));
   return onSnapshot(
     q,
     (snap) => {
-      const refreshEntries: RefreshHistoryEntry[] = [];
-      const masterEntries: MasterChangeHistoryEntry[] = [];
-
-      snap.docs.forEach((docSnap) => {
-        const d = docSnap.data() as Record<string, unknown>;
-        if (isMasterLogDoc(d)) {
-          masterEntries.push(parseMasterHistoryDoc(docSnap.id, d));
-        } else {
-          refreshEntries.push({
-            id: String(d.id || docSnap.id),
-            refreshedAt: tsToIso(d.refreshedAt),
-            responsibleName: String(d.responsibleName || ''),
-            totalSelectedCount: Number(d.totalSelectedCount) || 0,
-            affectedAssyCount: Number(d.affectedAssyCount) || 0,
-            unaffectedAssyCount: Number(d.unaffectedAssyCount) || 0,
-            affectedDiffs: Array.isArray(d.affectedDiffs)
-              ? (d.affectedDiffs as RefreshHistoryEntry['affectedDiffs'])
-              : [],
-          });
-        }
-      });
-
-      refreshEntries.sort((a, b) => b.refreshedAt.localeCompare(a.refreshedAt));
-      masterEntries.sort((a, b) => b.changedAt.localeCompare(a.changedAt));
+      const { refreshHistory: refreshEntries, masterChangeHistory: masterEntries } =
+        splitRefreshHistorySnap(snap);
       onData(refreshEntries);
       if (onMasterHistory) {
         onMasterHistory(masterEntries);
@@ -2395,10 +2545,7 @@ export async function deleteMasterChangeHistoryInCloud(entryId: string): Promise
   const docId = toSharedDocId(entryId, 'mhist');
   const path = `refreshHistory/${docId}`;
   try {
-    const snap = await getDoc(doc(db, 'refreshHistory', docId));
-    if (snap.exists()) {
-      await deleteDoc(doc(db, 'refreshHistory', docId));
-    }
+    await deleteDoc(doc(db, 'refreshHistory', docId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -2432,11 +2579,8 @@ export async function moveRefreshHistoryToRecycleBinInCloud(
   const binDocId = toSharedDocId(binItem.id, 'bin_hist');
   const path = useDedicatedRecycleBin ? `recycleBin/${binDocId}` : `refreshHistory/${histDocId}`;
   try {
-    const snap = await getDoc(doc(db, 'refreshHistory', histDocId));
     if (!useDedicatedRecycleBin) {
-      if (snap.exists()) {
-        await deleteDoc(doc(db, 'refreshHistory', histDocId));
-      }
+      await deleteDoc(doc(db, 'refreshHistory', histDocId));
       return binDocId;
     }
 
@@ -2445,9 +2589,7 @@ export async function moveRefreshHistoryToRecycleBinInCloud(
       doc(db, 'recycleBin', binDocId),
       buildRecycleBinFirestoreDoc(uid, { ...binItem, originalId: histDocId }, binDocId)
     );
-    if (snap.exists()) {
-      batch.delete(doc(db, 'refreshHistory', histDocId));
-    }
+    batch.delete(doc(db, 'refreshHistory', histDocId));
     await batch.commit();
     return binDocId;
   } catch (error) {
@@ -2508,41 +2650,72 @@ export async function addMasterItemToRecycleBinInCloud(
   }
 }
 
-export function subscribeRecycleBin(
-  onData: (items: RecycleBinItem[]) => void,
-  onError: (err: Error) => void
-) {
-  const path = 'recycleBin';
-  const q = query(collection(db, 'recycleBin'), orderBy('deletedAt', 'desc'), limit(60));
+function parseRecycleBinSnap(snap: QuerySnapshot<DocumentData>): RecycleBinItem[] {
   const validTypes = new Set<string>([
     'assy_record',
     'refresh_history',
     'auto_cut_item',
     'feeder_item',
   ]);
+  const items: RecycleBinItem[] = snap.docs
+    .map((docSnap) => {
+      const d = docSnap.data();
+      return {
+        id: String(d.id || docSnap.id),
+        itemType: d.itemType as RecycleBinItemType,
+        originalCollection: d.originalCollection as RecycleBinOriginalCollection,
+        originalId: String(d.originalId || ''),
+        title: String(d.title || 'Item'),
+        subtitle: String(d.subtitle || ''),
+        deletedAt: tsToIso(d.deletedAt),
+        payload: (d.payload && typeof d.payload === 'object' ? d.payload : {}) as Record<
+          string,
+          unknown
+        >,
+      };
+    })
+    .filter((item) => validTypes.has(item.itemType));
+  items.sort((a, b) => b.deletedAt.localeCompare(a.deletedAt));
+  return items;
+}
+
+/**
+ * Lazy, one-time fetch of Recycle Bin (deduplicated in-flight).
+ * Only called when user navigates to the Recycle Bin tab or clicks explicit Cloud Refresh.
+ */
+export function fetchRecycleBinOnce(
+  maxDocs = 30
+): Promise<{ items: RecycleBinItem[]; cloudAvailable: boolean }> {
+  if (inFlightRecycleFetch) return inFlightRecycleFetch;
+  const path = 'recycleBin';
+  const req = (async () => {
+    try {
+      const q = query(collection(db, 'recycleBin'), orderBy('deletedAt', 'desc'), limit(maxDocs));
+      const snap = await withFirestoreRetry(() => getDocs(q));
+      return { items: parseRecycleBinSnap(snap), cloudAvailable: true };
+    } catch (error) {
+      if (isPermissionDeniedError(error)) {
+        return { items: [], cloudAvailable: false };
+      }
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  })().finally(() => {
+    inFlightRecycleFetch = null;
+  });
+  inFlightRecycleFetch = req;
+  return req;
+}
+
+export function subscribeRecycleBin(
+  onData: (items: RecycleBinItem[]) => void,
+  onError: (err: Error) => void
+) {
+  const path = 'recycleBin';
+  const q = query(collection(db, 'recycleBin'), orderBy('deletedAt', 'desc'), limit(30));
   return onSnapshot(
     q,
     (snap) => {
-      const items: RecycleBinItem[] = snap.docs
-        .map((docSnap) => {
-          const d = docSnap.data();
-          return {
-            id: String(d.id || docSnap.id),
-            itemType: d.itemType as RecycleBinItemType,
-            originalCollection: d.originalCollection as RecycleBinOriginalCollection,
-            originalId: String(d.originalId || ''),
-            title: String(d.title || 'Item'),
-            subtitle: String(d.subtitle || ''),
-            deletedAt: tsToIso(d.deletedAt),
-            payload: (d.payload && typeof d.payload === 'object' ? d.payload : {}) as Record<
-              string,
-              unknown
-            >,
-          };
-        })
-        .filter((item) => validTypes.has(item.itemType));
-      items.sort((a, b) => b.deletedAt.localeCompare(a.deletedAt));
-      onData(items);
+      onData(parseRecycleBinSnap(snap));
     },
     (error) => {
       try {
@@ -2563,10 +2736,7 @@ export async function restoreAssyFromRecycleBinInCloud(
   const path = `recycleBin/${binDocId}`;
   try {
     let targetAssyId = toSharedDocId(binItem.originalId || restoredRecord.id, 'assy');
-    const [existingAssySnap, existingBinSnap] = await Promise.all([
-      getDoc(doc(db, 'assyRecords', targetAssyId)),
-      getDoc(doc(db, 'recycleBin', binDocId)),
-    ]);
+    const existingAssySnap = await getDoc(doc(db, 'assyRecords', targetAssyId));
 
     if (existingAssySnap.exists()) {
       targetAssyId = `restored_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -2583,9 +2753,7 @@ export async function restoreAssyFromRecycleBinInCloud(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    if (existingBinSnap.exists()) {
-      batch.delete(doc(db, 'recycleBin', binDocId));
-    }
+    batch.delete(doc(db, 'recycleBin', binDocId));
     await batch.commit();
     return {
       ...restoredRecord,
@@ -2609,10 +2777,7 @@ export async function restoreHistoryFromRecycleBinInCloud(
   const path = `recycleBin/${binDocId}`;
   try {
     let targetHistId = toSharedDocId(binItem.originalId || restoredEntry.id, 'hist');
-    const [existingHistSnap, existingBinSnap] = await Promise.all([
-      getDoc(doc(db, 'refreshHistory', targetHistId)),
-      getDoc(doc(db, 'recycleBin', binDocId)),
-    ]);
+    const existingHistSnap = await getDoc(doc(db, 'refreshHistory', targetHistId));
 
     if (existingHistSnap.exists()) {
       targetHistId = `restored_hist_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -2631,9 +2796,7 @@ export async function restoreHistoryFromRecycleBinInCloud(
       affectedDiffs: compactedDiffs,
       createdAt: serverTimestamp(),
     });
-    if (existingBinSnap.exists()) {
-      batch.delete(doc(db, 'recycleBin', binDocId));
-    }
+    batch.delete(doc(db, 'recycleBin', binDocId));
     await withFirestoreRetry(() => batch.commit());
     return { ...restoredEntry, id: targetHistId };
   } catch (error) {
@@ -2645,10 +2808,7 @@ export async function permanentlyDeleteRecycleBinItemFromCloud(binId: string): P
   const binDocId = toSharedDocId(binId, 'bin');
   const path = `recycleBin/${binDocId}`;
   try {
-    const snap = await getDoc(doc(db, 'recycleBin', binDocId));
-    if (snap.exists()) {
-      await deleteDoc(doc(db, 'recycleBin', binDocId));
-    }
+    await deleteDoc(doc(db, 'recycleBin', binDocId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

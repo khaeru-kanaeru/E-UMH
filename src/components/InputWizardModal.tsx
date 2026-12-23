@@ -2440,6 +2440,7 @@ export function InputWizardModal({
                         <th className="py-2 px-2">Acc R</th>
                         <th className="py-2 px-2">Term F</th>
                         <th className="py-2 px-2">Acc F</th>
+                        <th className="py-2 px-2">Note R/F</th>
                         <th className="py-2 px-2">Mark / D/C</th>
                         <th className="py-2 px-2">Auto-Cut</th>
                       </tr>
@@ -2464,6 +2465,9 @@ export function InputWizardModal({
                           <td className="py-1.5 px-2 font-mono-num">{r.termF || '-'}</td>
                           <td className="py-1.5 px-2 font-mono-num">
                             {[r.accF1, r.accF2].filter(Boolean).join(', ') || '-'}
+                          </td>
+                          <td className="py-1.5 px-2 font-mono-num">
+                            {[r.noteR, r.noteF].filter(Boolean).join(' / ') || '-'}
                           </td>
                           <td className="py-1.5 px-2 font-mono-num">
                             {[r.markerR, r.markerF, r.dcR, r.dcF].filter(Boolean).join(' · ') || '-'}

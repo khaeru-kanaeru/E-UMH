@@ -125,6 +125,8 @@ export function SubStepSourceModal({
             r.row.accR2,
             r.row.accF1,
             r.row.accF2,
+            r.row.noteR || '',
+            r.row.noteF || '',
             r.row.markerR,
             r.row.markerF,
             r.row.jointNo,
@@ -421,8 +423,18 @@ export function SubStepSourceModal({
                             <th className="py-2.5 px-2.5">Term F</th>
                             {filteredSection.showSealCols && (
                               <>
-                                <th className="py-2.5 px-2.5">Seal R</th>
-                                <th className="py-2.5 px-2.5">Seal F</th>
+                                <th className="py-2.5 px-2.5">
+                                  {filteredSection.sealColsTitle?.[0] || 'Seal R'}
+                                </th>
+                                <th className="py-2.5 px-2.5">
+                                  {filteredSection.sealColsTitle?.[1] || 'Seal F'}
+                                </th>
+                              </>
+                            )}
+                            {filteredSection.showNoteCols && (
+                              <>
+                                <th className="py-2.5 px-2.5 bg-amber-900">Note R</th>
+                                <th className="py-2.5 px-2.5 bg-amber-900">Note F</th>
                               </>
                             )}
                             {filteredSection.showMarkerCols && (
@@ -520,7 +532,13 @@ export function SubStepSourceModal({
                                 </td>
                                 {filteredSection.showSealCols && (
                                   <>
-                                    <td className="py-2 px-2.5 font-mono-num text-slate-700 whitespace-nowrap">
+                                    <td
+                                      className={`py-2 px-2.5 font-mono-num whitespace-nowrap ${
+                                        hl.has('accR')
+                                          ? 'font-semibold text-blue-800 bg-blue-50/40'
+                                          : 'text-slate-700'
+                                      }`}
+                                    >
                                       {[r.accR1, r.accR2].filter(Boolean).join(' / ') || '-'}
                                       {r.rAf && (
                                         <span className="ml-1 px-1 py-0.2 rounded bg-emerald-100 text-emerald-700 text-[9px] font-bold">
@@ -528,13 +546,41 @@ export function SubStepSourceModal({
                                         </span>
                                       )}
                                     </td>
-                                    <td className="py-2 px-2.5 font-mono-num text-slate-700 whitespace-nowrap">
+                                    <td
+                                      className={`py-2 px-2.5 font-mono-num whitespace-nowrap ${
+                                        hl.has('accF')
+                                          ? 'font-semibold text-blue-800 bg-blue-50/40'
+                                          : 'text-slate-700'
+                                      }`}
+                                    >
                                       {[r.accF1, r.accF2].filter(Boolean).join(' / ') || '-'}
                                       {r.fAf && (
                                         <span className="ml-1 px-1 py-0.2 rounded bg-emerald-100 text-emerald-700 text-[9px] font-bold">
                                           AF
                                         </span>
                                       )}
+                                    </td>
+                                  </>
+                                )}
+                                {filteredSection.showNoteCols && (
+                                  <>
+                                    <td
+                                      className={`py-2 px-2.5 font-mono-num whitespace-nowrap ${
+                                        hl.has('noteR')
+                                          ? 'font-semibold text-amber-800 bg-amber-50/60'
+                                          : 'text-slate-600'
+                                      }`}
+                                    >
+                                      {r.noteR || '-'}
+                                    </td>
+                                    <td
+                                      className={`py-2 px-2.5 font-mono-num whitespace-nowrap ${
+                                        hl.has('noteF')
+                                          ? 'font-semibold text-amber-800 bg-amber-50/60'
+                                          : 'text-slate-600'
+                                      }`}
+                                    >
+                                      {r.noteF || '-'}
                                     </td>
                                   </>
                                 )}
