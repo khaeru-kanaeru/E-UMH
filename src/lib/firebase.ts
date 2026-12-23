@@ -10,18 +10,32 @@ import {
   persistentMultipleTabManager,
 } from 'firebase/firestore';
 
+// Public Firebase Web SDK config fallback for static builds (e.g. GitHub Pages) when CI env vars are unset.
+// Security is enforced by Firestore Security Rules and Firebase Auth Authorized Domains.
+const DEFAULT_FIREBASE_CONFIG = {
+  apiKey: 'AIzaSyAAqEUQ81_g0OY78miyEeEdZB1aFlqasls',
+  authDomain: 'esta-81d78.firebaseapp.com',
+  projectId: 'esta-81d78',
+  storageBucket: 'esta-81d78.firebasestorage.app',
+  messagingSenderId: '297606730211',
+  appId: '1:297606730211:web:f4c4dd877c0134f03510d6',
+  databaseId: 'default',
+};
+
 const firebaseConfig = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
-  appId: import.meta.env.VITE_FIREBASE_APP_ID,
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || DEFAULT_FIREBASE_CONFIG.apiKey,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || DEFAULT_FIREBASE_CONFIG.authDomain,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_CONFIG.projectId,
+  storageBucket:
+    import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || DEFAULT_FIREBASE_CONFIG.storageBucket,
+  messagingSenderId:
+    import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || DEFAULT_FIREBASE_CONFIG.messagingSenderId,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || DEFAULT_FIREBASE_CONFIG.appId,
 };
 
 export const FIREBASE_PROJECT_ID = firebaseConfig.projectId || '';
 export const FIRESTORE_DATABASE_ID =
-  import.meta.env.VITE_FIREBASE_DATABASE_ID || '(default)';
+  import.meta.env.VITE_FIREBASE_DATABASE_ID || DEFAULT_FIREBASE_CONFIG.databaseId;
 
 const CONSOLE_DB_SEGMENT =
   FIRESTORE_DATABASE_ID === '(default)' ? '-default-' : FIRESTORE_DATABASE_ID;
